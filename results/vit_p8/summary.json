@@ -1,0 +1,9 @@
+{
+  "name": "vit_p8",
+  "parameters": 1230922,
+  "final_val_acc": 0.6962000131607056,
+  "best_val_acc": 0.6972000002861023,
+  "train_minutes": 1.9305829451962684,
+  "peak_gpu_mb": 164.10400390625,
+  "device": "NVIDIA RTX A6000"
+}

@@ -1,0 +1,540 @@
+%% md
+# 1. Convolutions and a Small CNN
+
+A convolutional neural network is built from one operation, the convolution, applied over and over.
+This notebook derives the convolution from two assumptions about images, implements it from scratch,
+checks it against PyTorch, and then assembles the CNN we train for the rest of the tutorial.
+
+**Outline.** 1.1 Why not a fully connected network? · 1.2 Cross-correlation from scratch ·
+1.3 Padding and stride · 1.4 Channels · 1.5 Pooling · 1.6 Translation equivariance, tested ·
+1.7 Receptive fields · 1.8 Batch normalization · 1.9 The SmallCNN · 1.10 Counting cost
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+
+%% md
+## 1.1 Why not a fully connected network?
+
+A multilayer perceptron (MLP) flattens the image into a vector $\mathbf{x} \in \mathbb{R}^{3072}$
+($3 \cdot 32 \cdot 32$) and multiplies it by a weight matrix. A first hidden layer with as many
+units as there are inputs already has $3072^2 \approx 9.4$ million weights, and it treats pixel
+$(0,0)$ and pixel $(31,31)$ as unrelated inputs: if it learns to recognize an eye in the upper-left
+corner, that knowledge does not transfer to an eye in the lower-right corner.
+
+Following d2l §7.1, write a hidden representation $\mathbf{H}$ that keeps the 2-D layout, with a
+fully general linear map from the input $\mathbf{X}$:
+
+$$
+[\mathbf{H}]_{i,j} = u_{i,j} + \sum_{k}\sum_{l} [\mathsf{W}]_{i,j,k,l}\,[\mathbf{X}]_{k,l}
+= u_{i,j} + \sum_{a}\sum_{b} [\mathsf{V}]_{i,j,a,b}\,[\mathbf{X}]_{i+a,\,j+b},
+$$
+
+where the second form only re-indexes the input relative to the output location ($k=i+a$,
+$l=j+b$). Two assumptions about natural images cut the parameter count dramatically:
+
+1. **Translation invariance (weight sharing).** A detector should respond to a pattern in the same
+   way wherever the pattern appears. So $\mathsf{V}$ must not depend on the location $(i,j)$:
+   $[\mathsf{V}]_{i,j,a,b} = [\mathbf{V}]_{a,b}$ and $u_{i,j}=u$.
+2. **Locality.** To decide what is at $(i,j)$ we only need to look nearby: $[\mathbf{V}]_{a,b}=0$
+   whenever $|a|>\Delta$ or $|b|>\Delta$.
+
+What remains is
+
+$$
+[\mathbf{H}]_{i,j} = u + \sum_{a=-\Delta}^{\Delta}\sum_{b=-\Delta}^{\Delta} [\mathbf{V}]_{a,b}\,[\mathbf{X}]_{i+a,\,j+b},
+$$
+
+a *convolutional layer*. A $3 \times 3$ kernel ($\Delta=1$) has 9 weights instead of millions.
+These two assumptions are the **inductive bias** of a CNN: knowledge built into the architecture
+rather than learned from data. Much of this tutorial is about what that bias buys and what it costs,
+compared with a Vision Transformer, which assumes much less.
+
+%% code
+mlp_params = 3072 * 3072 + 3072
+conv_params = 3 * 3 * 3 * 64 + 64
+print(f"MLP layer 3072 -> 3072: {mlp_params:,} parameters")
+print(f"Conv layer 3 -> 64 channels, 3x3 kernel: {conv_params:,} parameters "
+      f"(and it keeps the 32x32 layout)")
+
+%% md
+## 1.2 Cross-correlation from scratch
+
+What deep-learning libraries call "convolution" is, strictly, *cross-correlation*: slide the kernel
+over the input and take a dot product at every position (a true convolution would flip the kernel
+first; since the kernel is learned, the distinction does not matter). For input of size
+$n_h \times n_w$ and kernel $k_h \times k_w$, the output has size
+$(n_h - k_h + 1) \times (n_w - k_w + 1)$.
+
+The function below is the `corr2d` of d2l §7.2 (code under the MIT-0 license).
+
+%% code
+#@save
+def corr2d(X: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
+    """2-D cross-correlation of a single-channel input X with kernel K (from d2l.ai §7.2)."""
+    h, w = K.shape
+    Y = torch.zeros((X.shape[0] - h + 1, X.shape[1] - w + 1))
+    for i in range(Y.shape[0]):
+        for j in range(Y.shape[1]):
+            Y[i, j] = (X[i:i + h, j:j + w] * K).sum()
+    return Y
+
+%% code
+X = torch.arange(9.0).reshape(3, 3)
+K = torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+print(corr2d(X, K))
+# The same computation with PyTorch's batched, multi-channel conv2d.
+print(F.conv2d(X[None, None], K[None, None])[0, 0])
+
+%% md
+**An edge detector.** A kernel $[1, -1]$ responds where neighbouring pixels differ, i.e. at vertical
+edges. Applied to a real image (converted to grayscale), it highlights vertical structure.
+
+%% code
+img = load_cifar10(train=True)[7][0]               # a CIFAR-10 image
+gray = img.mean(dim=0)                             # [32, 32]
+kernels = {
+    "vertical edges": torch.tensor([[1.0, -1.0]]),
+    "horizontal edges": torch.tensor([[1.0], [-1.0]]),
+    "blur (3x3 mean)": torch.full((3, 3), 1 / 9),
+    "Laplacian": torch.tensor([[0.0, 1, 0], [1, -4, 1], [0, 1, 0]]),
+}
+outs = [gray] + [corr2d(gray, k) for k in kernels.values()]
+fig = show_images([o for o in outs], ["grayscale"] + list(kernels), ncols=5, scale=2, cmap="gray")
+
+%% md
+**Learning a kernel.** In a CNN nobody designs the kernels: they are learned. As a minimal example
+(d2l §7.2.4), we generate the output of the vertical-edge kernel and recover the kernel by gradient
+descent on the squared error.
+
+%% code
+target = F.conv2d(gray[None, None], torch.tensor([[[[1.0, -1.0]]]]))
+torch.manual_seed(0)
+conv = nn.Conv2d(1, 1, kernel_size=(1, 2), bias=False)
+opt = torch.optim.Adam(conv.parameters(), lr=0.1)
+for step in range(100):
+    loss = ((conv(gray[None, None]) - target) ** 2).mean()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+    if step % 25 == 24:
+        print(f"step {step + 1}: loss {loss.item():.2e}, kernel {conv.weight.data.view(-1).numpy().round(3)}")
+
+%% md
+The kernel converges to $[1, -1]$. (With plain SGD this small problem is slow: neighbouring pixels
+are highly correlated, so the loss changes quickly along $w_1 + w_2$ but very slowly along
+$w_1 - w_2$, the direction we need. Adam normalizes its step sizes and makes faster progress along
+the flat direction here, although it does not cure ill-conditioning in general. Optimizers are
+discussed in Notebook 04.)
+
+%% md
+## 1.3 Padding and stride
+
+Two hyperparameters control the output size.
+
+* **Padding** $p$ adds rows/columns (usually zeros) around the input so that border pixels are
+  covered as often as interior ones and the output need not shrink. With $p_h$ total rows of padding,
+  the output height is $n_h - k_h + p_h + 1$; choosing $p_h = k_h - 1$ (i.e. padding 1 on each side
+  for a $3\times3$ kernel) keeps the size unchanged.
+* **Stride** $s$ moves the window $s$ pixels at a time, downsampling the output:
+
+$$
+n_\text{out} = \left\lfloor \frac{n_\text{in} + 2p - k}{s} \right\rfloor + 1 .
+$$
+
+A layer with kernel $p\times p$ and stride $p$ visits non-overlapping $p \times p$ tiles: we will
+meet exactly this layer again as the *patch embedding* of the Vision Transformer (Notebook 03).
+
+%% code
+#@save
+def conv_output_size(n: int, k: int, p: int = 0, s: int = 1) -> int:
+    """Spatial output size of a convolution or pooling layer."""
+    return (n + 2 * p - k) // s + 1
+
+%% code
+x = torch.rand(1, 1, 32, 32)
+for k, p, s in [(3, 0, 1), (3, 1, 1), (5, 2, 1), (3, 1, 2), (4, 0, 4), (8, 0, 8)]:
+    y = nn.Conv2d(1, 1, kernel_size=k, padding=p, stride=s)(x)
+    print(f"kernel {k}, padding {p}, stride {s}: output {tuple(y.shape[-2:])}, "
+          f"formula {conv_output_size(32, k, p, s)}")
+
+%% md
+## 1.4 Multiple input and output channels
+
+Colour images have $c_i = 3$ input channels, and each layer produces many output channels (feature
+maps). A kernel therefore has shape $c_o \times c_i \times k_h \times k_w$: each output channel sums
+the cross-correlations over all input channels,
+
+$$
+[\mathbf{H}]_{o,i,j} = b_o + \sum_{c=1}^{c_i} \sum_{a,b} [\mathsf{K}]_{o,c,a,b}\,[\mathbf{X}]_{c,\,i+a,\,j+b}.
+$$
+
+Parameters: $c_o (c_i k_h k_w + 1)$. Multiply–accumulate operations (MACs):
+$c_o c_i k_h k_w \cdot h_\text{out} w_\text{out}$. A $1\times1$ convolution mixes channels at
+each pixel independently: it is a fully connected layer applied to every pixel, with shared weights.
+
+%% code
+def corr2d_multi_in_out(X: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
+    """X: [c_i, h, w], K: [c_o, c_i, kh, kw] -> [c_o, h', w'] (d2l §7.4, by explicit loops)."""
+    return torch.stack([sum(corr2d(x, k) for x, k in zip(X, Ko)) for Ko in K])
+
+
+X = torch.rand(3, 8, 8)
+K = torch.rand(4, 3, 3, 3)
+ours = corr2d_multi_in_out(X, K)
+torch_out = F.conv2d(X[None], K)[0]
+print("shapes:", tuple(ours.shape), "| max |difference| vs F.conv2d:",
+      f"{(ours - torch_out).abs().max().item():.2e}")
+
+%% md
+## 1.5 Pooling
+
+A pooling layer summarizes each window with a fixed function, the maximum or the average, with no
+parameters. A $2\times2$ pooling with stride 2 halves the resolution, which (i) reduces computation
+in later layers and (ii) lets later kernels see a larger part of the image. Max pooling also makes
+the output insensitive to *small* shifts inside a window, but, as we test next, not to every shift.
+
+%% code
+X = torch.tensor([[1.0, 2, 0, 0], [3, 4, 0, 1], [0, 0, 5, 6], [1, 0, 7, 8]])
+print("max pool:\n", F.max_pool2d(X[None, None], 2)[0, 0])
+print("avg pool:\n", F.avg_pool2d(X[None, None], 2)[0, 0])
+
+%% md
+## 1.6 Translation equivariance, tested
+
+A function $f$ is **equivariant** to translations $T_\delta$ if shifting the input shifts the output
+by the same amount, $f(T_\delta \mathbf{x}) = T_\delta f(\mathbf{x})$, and **invariant** if the output
+does not change at all, $f(T_\delta \mathbf{x}) = f(\mathbf{x})$. A convolution with stride 1 is
+equivariant by construction: the same weights are applied at every location. But a real CNN only
+approximately inherits this property:
+
+* **Borders.** Shifting moves content off one edge and brings in zeros at the other; zero padding
+  also tells the network where the border is.
+* **Downsampling.** After a stride-2 pooling, a 1-pixel input shift is a half-pixel shift of the
+  output grid, which cannot be represented exactly (Azulay & Weiss, 2019; Zhang, 2019). Only shifts
+  by multiples of the total stride map to clean shifts of the downsampled features.
+* **Classifier.** Global average pooling at the end turns equivariant feature maps into a (nearly)
+  invariant vector, but only if the features themselves shifted cleanly.
+
+We measure this on random convolutional layers with circular shifts (`torch.roll`), so that border
+effects are excluded and only the effect of the layer type remains.
+
+%% code
+def equivariance_error(f, x: torch.Tensor, shift: int, out_shift: int) -> float:
+    """Relative error between f(shift(x)) and shift(f(x)), with circular shifts along width."""
+    a = f(torch.roll(x, shift, dims=-1))
+    b = torch.roll(f(x), out_shift, dims=-1)
+    return ((a - b).norm() / b.norm()).item()
+
+
+torch.manual_seed(0)
+x = torch.rand(1, 3, 32, 32)
+conv = nn.Conv2d(3, 8, 3, padding=1, padding_mode="circular")
+conv_pool = nn.Sequential(conv, nn.MaxPool2d(2))
+with torch.no_grad():
+    for s in [1, 2, 3, 4]:
+        e1 = equivariance_error(conv, x, s, s)
+        e2 = equivariance_error(conv_pool, x, s, s // 2) if s % 2 == 0 else \
+             equivariance_error(conv_pool, x, s, round(s / 2))
+        print(f"shift {s} px: conv error {e1:.2e} | conv+maxpool(2) error {e2:.3f}")
+
+%% md
+The stride-1 convolution is exactly equivariant (error at floating-point precision) for every
+shift. After a $2\times2$ max-pool, even shifts are still exact (they become clean 1- or 2-pixel
+shifts of the pooled map), while odd shifts give a large error: the pooled grid cannot move by half
+a pixel. Our SmallCNN pools twice, so its exactly-equivariant shifts are multiples of 4 pixels, and
+the zero padding adds border effects on top. Keep this in mind for the translation experiment in
+Notebook 05.
+
+## 1.7 Receptive fields
+
+The **receptive field** of a unit is the input region that can influence it. With layers of kernel
+size $k_l$ and stride $s_l$, the receptive field $r$ and the *jump* $j$ (distance in input pixels
+between adjacent units) grow as
+
+$$
+r_l = r_{l-1} + (k_l - 1)\, j_{l-1}, \qquad j_l = j_{l-1}\, s_l, \qquad r_0 = j_0 = 1 .
+$$
+
+Stacking small kernels grows the receptive field linearly, and pooling multiplies the rate. This is
+how a CNN goes from edges to object parts to objects while every individual layer stays local. The
+*theoretical* receptive field is an upper bound; the *effective* one, where the input actually
+matters, is much smaller and roughly Gaussian (Luo et al., 2016). We measure it in Notebook 05.
+
+%% code
+#@save
+def receptive_fields(layers: Sequence[Tuple[str, int, int]]) -> List[Tuple[str, int, int]]:
+    """layers: (name, kernel, stride). Returns (name, receptive field, jump) after each layer."""
+    r, j, out = 1, 1, []
+    for name, k, s in layers:
+        r, j = r + (k - 1) * j, j * s
+        out.append((name, r, j))
+    return out
+
+%% code
+smallcnn_layers = [("block1.conv1", 3, 1), ("block1.conv2", 3, 1), ("pool1", 2, 2),
+                   ("block2.conv1", 3, 1), ("block2.conv2", 3, 1), ("pool2", 2, 2),
+                   ("block3.conv1", 3, 1), ("block3.conv2", 3, 1)]
+for name, r, j in receptive_fields(smallcnn_layers):
+    print(f"{name:14s} receptive field {r:2d} x {r:2d} px, jump {j}")
+
+%% md
+Each unit of the last block sees a $32 \times 32$ window in theory, i.e. the whole image, but only
+the last two layers can relate content more than about 16 pixels apart. A Vision Transformer, by
+contrast, lets every patch interact with every other patch from the very first layer.
+
+## 1.8 Batch normalization
+
+Deep networks train faster and more reliably when the inputs to each layer are kept at a stable
+scale. **Batch normalization** (Ioffe & Szegedy, 2015) standardizes each channel with statistics of
+the current mini-batch $\mathcal{B}$ and then applies a learned scale $\gamma$ and shift $\beta$:
+
+$$
+\hat{x} = \frac{x - \mu_\mathcal{B}}{\sqrt{\sigma_\mathcal{B}^2 + \epsilon}}, \qquad
+y = \gamma \hat{x} + \beta .
+$$
+
+For a convolutional layer the mean and variance are taken over the batch *and* both spatial
+dimensions, separately for each channel. The layer behaves differently in the two modes:
+
+* `model.train()`: uses the current batch statistics and updates running averages of them;
+* `model.eval()`: uses the running averages, so a prediction does not depend on the other images in
+  the batch.
+
+This train/eval difference is real and will matter in Notebook 04, where training accuracy is
+measured in train mode. Below we implement batch normalization by hand and check it against
+`nn.BatchNorm2d` in both modes.
+
+%% code
+def batch_norm_manual(x, gamma, beta, running_mean, running_var, training, momentum=0.1, eps=1e-5):
+    """x: [b, c, h, w]. Mirrors nn.BatchNorm2d (unbiased variance for the running estimate)."""
+    if training:
+        mean = x.mean(dim=(0, 2, 3))
+        var = x.var(dim=(0, 2, 3), unbiased=False)
+        n = x.numel() / x.size(1)
+        running_mean.mul_(1 - momentum).add_(momentum * mean)
+        running_var.mul_(1 - momentum).add_(momentum * var * n / (n - 1))
+    else:
+        mean, var = running_mean, running_var
+    x_hat = (x - mean[None, :, None, None]) / torch.sqrt(var[None, :, None, None] + eps)
+    return gamma[None, :, None, None] * x_hat + beta[None, :, None, None]
+
+
+torch.manual_seed(0)
+x = torch.randn(16, 4, 8, 8) * 3 + 1
+bn = nn.BatchNorm2d(4)
+rm, rv = torch.zeros(4), torch.ones(4)
+for mode in (True, False):
+    bn.train(mode)
+    ours = batch_norm_manual(x, bn.weight.data, bn.bias.data, rm, rv, training=mode)
+    print(f"training={mode}: max |ours - nn.BatchNorm2d| = {(ours - bn(x)).abs().max().item():.2e}")
+bn.train()
+print("train-mode output mean/std per channel:", bn(x).mean(dim=(0, 2, 3)).detach().numpy().round(3),
+      bn(x).std(dim=(0, 2, 3)).detach().numpy().round(3))
+
+%% md
+## 1.9 The SmallCNN
+
+Our CNN follows the VGG pattern (Simonyan & Zisserman, 2015): blocks of two $3\times3$
+convolution–BatchNorm–ReLU layers, with $2\times2$ max pooling between blocks, doubling the number
+of channels whenever the resolution halves. A **global average pooling** (GAP) layer averages each
+of the 256 final feature maps over all $8 \times 8$ positions, and one linear layer maps the
+256-vector to 10 class scores (logits).
+
+```
+input 3x32x32 -> Normalize
+block1: [conv3x3 -> BN -> ReLU] x 2, 64 ch     32x32
+pool1:  max 2x2                                16x16
+block2: [conv3x3 -> BN -> ReLU] x 2, 128 ch    16x16
+pool2:  max 2x2                                 8x8
+block3: [conv3x3 -> BN -> ReLU] x 2, 256 ch     8x8
+GAP -> linear 256 -> 10
+```
+
+Convolutions before BatchNorm have no bias, because BatchNorm's $\beta$ already provides one. GAP
+instead of flattening keeps the head small (2,570 parameters instead of 163,850) and makes the
+classifier treat every position alike.
+
+Models are created through a small **registry**: each model class registers itself under a name, and
+`build_model(name, **kwargs)` constructs it. Training code (Notebook 04) only ever deals with names
+and keyword arguments, so adding a new architecture never requires changing the training loop.
+
+%% code
+#@save
+MODEL_REGISTRY: Dict[str, type] = {}
+
+
+def register_model(name: str):
+    """Class decorator: make a model constructible as build_model(name, **kwargs)."""
+    def decorator(cls):
+        MODEL_REGISTRY[name] = cls
+        return cls
+    return decorator
+
+
+def build_model(name: str, **kwargs) -> nn.Module:
+    if name not in MODEL_REGISTRY:
+        raise KeyError(f"unknown model {name!r}; registered: {sorted(MODEL_REGISTRY)}")
+    return MODEL_REGISTRY[name](**kwargs)
+
+
+def count_params(model: nn.Module, trainable_only: bool = True) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad or not trainable_only)
+
+%% code
+#@save
+def conv_bn_relu(c_in: int, c_out: int) -> nn.Sequential:
+    """3x3 convolution (zero padding 1, no bias) -> BatchNorm -> ReLU."""
+    return nn.Sequential(
+        nn.Conv2d(c_in, c_out, kernel_size=3, padding=1, bias=False),
+        nn.BatchNorm2d(c_out),
+        nn.ReLU(),
+    )
+
+
+@register_model("cnn")
+class SmallCNN(nn.Module):
+    """VGG-style CIFAR-10 CNN, about 1.15M parameters."""
+
+    def __init__(self, num_classes: int = 10, widths: Tuple[int, int, int] = (64, 128, 256)):
+        super().__init__()
+        w1, w2, w3 = widths
+        self.normalize = Normalize()
+        self.features = nn.Sequential(OrderedDict([
+            ("block1", nn.Sequential(conv_bn_relu(3, w1), conv_bn_relu(w1, w1))),
+            ("pool1", nn.MaxPool2d(2)),
+            ("block2", nn.Sequential(conv_bn_relu(w1, w2), conv_bn_relu(w2, w2))),
+            ("pool2", nn.MaxPool2d(2)),
+            ("block3", nn.Sequential(conv_bn_relu(w2, w3), conv_bn_relu(w3, w3))),
+        ]))
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.head = nn.Linear(w3, num_classes)
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw images [b,3,32,32] -> final feature maps [b,256,8,8]."""
+        return self.features(self.normalize(x))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.pool(self.forward_features(x)).flatten(1))
+
+    def final_feature_block(self) -> Tuple[str, nn.Module]:
+        """The last feature-extraction block (randomized in the sanity check of Notebook 06)."""
+        return "features.block3", self.features.block3
+
+    def gradcam_layer(self) -> nn.Module:
+        """Layer whose 8x8 output maps Grad-CAM uses (Notebook 06)."""
+        return self.features.block3
+
+%% code
+cnn = build_model("cnn")
+print(f"SmallCNN: {count_params(cnn):,} parameters\n")
+for name, module in cnn.named_children():
+    print(f"{name:10s} {count_params(module):>9,}")
+for name, module in cnn.features.named_children():
+    print(f"  features.{name:7s} {count_params(module):>9,}")
+
+%% md
+Most parameters sit in block 3 ($256 \cdot 256 \cdot 9 \approx 590$k for its second convolution
+alone): the number of weights grows with the *square* of the channel count. Let us trace the shape
+of a batch through the network with forward hooks.
+
+%% code
+#@save
+def trace_shapes(model: nn.Module, x: torch.Tensor, modules: Sequence[str]) -> None:
+    """Print the output shape of the named submodules for input x."""
+    named = dict(model.named_modules())
+    handles = [named[m].register_forward_hook(
+        lambda _m, _i, out, m=m: print(f"{m:24s} -> {tuple(out.shape)}")) for m in modules]
+    try:
+        with torch.no_grad():
+            model.eval()(x)
+    finally:
+        for h in handles:
+            h.remove()
+
+%% code
+trace_shapes(cnn, torch.rand(2, 3, 32, 32),
+             ["normalize", "features.block1", "features.pool1", "features.block2",
+              "features.pool2", "features.block3", "pool", "head"])
+
+%% md
+## 1.10 Counting computation
+
+Parameter count is one measure of model size; computation is another, and the two can differ a lot.
+A convolution's weights are reused at every output position, so a layer with few parameters can
+still be expensive if its feature map is large. We count multiply–accumulate operations (MACs; one
+MAC $\approx$ 2 FLOPs) of every `Conv2d` and `Linear` layer with forward hooks. Notebook 03 extends
+this to the attention products of the ViT, which are not layers with weights.
+
+%% code
+#@save
+def count_macs(model: nn.Module, x: torch.Tensor) -> Dict[str, int]:
+    """Multiply-accumulates of each Conv2d / Linear layer for one forward pass of x
+    (per image). Attention matmuls without weights are not included."""
+    macs: Dict[str, int] = {}
+
+    def hook(name):
+        def fn(m, inp, out):
+            if isinstance(m, nn.Conv2d):
+                k = m.kernel_size[0] * m.kernel_size[1] * (m.in_channels // m.groups)
+                macs[name] = k * out[0].numel()
+            elif isinstance(m, nn.Linear):
+                macs[name] = m.in_features * out[0].numel()
+        return fn
+
+    handles = [m.register_forward_hook(hook(n)) for n, m in model.named_modules()
+               if isinstance(m, (nn.Conv2d, nn.Linear))]
+    try:
+        with torch.no_grad():
+            model.eval()(x[:1])
+    finally:
+        for h in handles:
+            h.remove()
+    return macs
+
+%% code
+macs = count_macs(cnn, torch.rand(1, 3, 32, 32))
+total = sum(macs.values())
+print(f"SmallCNN: {total / 1e6:.1f} M MACs per image ({2 * total / 1e6:.0f} MFLOPs)")
+blocks = {}
+for name, m in macs.items():
+    key = ".".join(name.split(".")[:2])
+    blocks[key] = blocks.get(key, 0) + m
+for k, v in blocks.items():
+    print(f"  {k:16s} {v / 1e6:6.1f} M MACs ({100 * v / total:4.1f}%)")
+
+%% md
+Block 1 holds about 3% of the parameters but about a quarter of the computation, because it
+runs at full $32 \times 32$ resolution; block 3 is the reverse. Keep these numbers for the
+comparison with the ViT in Notebook 03.
+
+## A note on deeper CNNs
+
+The SmallCNN is deliberately simple. Modern CNNs add residual connections (ResNet; He et al.,
+2016), which make networks with 50–150 layers trainable by letting each block learn a correction
+$\mathbf{x} + f(\mathbf{x})$; depthwise-separable convolutions (MobileNet, ConvNeXt), which cut cost
+by separating spatial and channel mixing; and larger kernels. The Vision Transformer reuses the
+residual idea: every Transformer block in Notebook 02 has the form $\mathbf{x} + f(\mathbf{x})$.
+
+## Summary
+
+* Weight sharing (translation invariance) and locality turn a dense layer into a convolution.
+* A stride-1 convolution is exactly translation-equivariant; pooling, striding and borders make a
+  CNN only approximately equivariant, with exact behaviour for shifts that are multiples of the
+  total stride.
+* Receptive fields grow with depth and pooling; every layer is local.
+* BatchNorm behaves differently in train and eval mode.
+* SmallCNN: 1.15M parameters, about 150M MACs per image.
+
+## References
+
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, Ch. 7 (CNNs), §8.2 (VGG), §8.5 (batch normalization), §8.6 (ResNet). https://d2l.ai
+* I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*, Ch. 9 (convolutional networks). MIT Press, 2016.
+* S. J. D. Prince. *Understanding Deep Learning*, Ch. 10. MIT Press, 2023.
+* K. Simonyan, A. Zisserman. Very deep convolutional networks for large-scale image recognition. *ICLR*, 2015.
+* S. Ioffe, C. Szegedy. Batch normalization. *ICML*, 2015.
+* W. Luo, Y. Li, R. Urtasun, R. Zemel. Understanding the effective receptive field in deep CNNs. *NeurIPS*, 2016.
+* A. Azulay, Y. Weiss. Why do deep convolutional networks generalize so poorly to small image transformations? *JMLR*, 2019.
+* R. Zhang. Making convolutional networks shift-invariant again. *ICML*, 2019.

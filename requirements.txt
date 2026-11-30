@@ -1,0 +1,8 @@
+# Tested with Python 3.11, torch 2.7.1, torchvision 0.22.1 (CUDA 11.8). Colab has all of these preinstalled.
+torch>=2.1
+torchvision>=0.16
+numpy
+pandas
+matplotlib
+scipy
+nbformat

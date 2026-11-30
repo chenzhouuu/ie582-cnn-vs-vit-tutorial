@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_convstem",
+  "parameters": 1264762,
+  "final_val_acc": 0.8051999807357788,
+  "best_val_acc": 0.8051999807357788,
+  "train_minutes": 2.796218453467979,
+  "peak_gpu_mb": 567.50244140625,
+  "device": "NVIDIA RTX A6000"
+}

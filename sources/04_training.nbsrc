@@ -1,0 +1,636 @@
+%% md
+# 4. Training Both Models
+
+We now train the SmallCNN and the SmallViT with **one shared recipe**: same data, augmentation,
+optimizer, learning-rate schedule and number of epochs. Any difference in the results then comes from
+the architectures, not from the training. Along the way we build the training loop, explain each
+ingredient of the recipe, learn to read training curves correctly, and try two stronger forms of
+data augmentation, Mixup and CutMix.
+
+**Outline.** 4.1 The loss · 4.2 From SGD to AdamW · 4.3 Learning-rate warm-up and cosine decay ·
+4.4 The training loop · 4.5 Training the baselines · 4.6 Reading the curves (a diagnostic) ·
+4.7 How much does augmentation matter? · 4.8 Mixup and CutMix · 4.9 Results
+
+The trained models are saved under `checkpoints/` and their logs under `results/`; Notebooks 05–08
+load them instead of training again. If a checkpoint is not on disk, it is downloaded from the
+GitHub release of this tutorial, and if that fails too, the model is trained here.
+
+%% code
+from ie582_tutorial import *
+import pandas as pd
+
+set_seed(42)
+device = get_device()
+print("device:", device)
+
+%% md
+## 4.1 The loss: softmax cross-entropy
+
+Both networks output a vector of $K = 10$ *logits* $\mathbf{o}$. The softmax turns logits into a
+probability distribution, and the **cross-entropy** loss is the negative log-probability of the
+correct class $y$:
+
+$$
+\hat{y}_k = \frac{\exp o_k}{\sum_j \exp o_j}, \qquad
+\ell(\mathbf{o}, y) = -\log \hat{y}_y = -o_y + \log\sum_j \exp o_j .
+$$
+
+Its gradient with respect to the logits is simply $\hat{\mathbf{y}} - \mathbf{e}_y$ (predicted minus
+one-hot target): the loss pushes the correct logit up and the others down in proportion to how much
+probability they wrongly receive. `F.cross_entropy` takes logits directly and evaluates the
+log-sum-exp in a numerically stable way. More generally, for a *soft* target distribution
+$\mathbf{t}$ (used by label smoothing and by Mixup below), $\ell = -\sum_k t_k \log \hat{y}_k$.
+
+%% code
+torch.manual_seed(0)
+o = torch.randn(3, 10, requires_grad=True)
+y = torch.tensor([1, 4, 9])
+F.cross_entropy(o, y, reduction="sum").backward()
+print("gradient == softmax - one_hot:",
+      torch.allclose(o.grad, o.softmax(-1) - F.one_hot(y, 10).float(), atol=1e-6))
+print("loss of a uniform prediction, log(10) =", round(math.log(10), 4))
+
+%% md
+A loss of $\log 10 \approx 2.30$ means "no idea": it is where every untrained classifier starts.
+
+## 4.2 From SGD to AdamW
+
+**Stochastic gradient descent** updates the parameters $\boldsymbol\theta$ with the gradient
+$\mathbf{g}_t$ of the loss on a mini-batch: $\boldsymbol\theta_{t+1} = \boldsymbol\theta_t - \eta\,\mathbf{g}_t$.
+Two refinements matter in practice:
+
+* **Momentum** averages gradients over time, $\mathbf{m}_t = \beta_1\mathbf{m}_{t-1} + (1-\beta_1)\mathbf{g}_t$,
+  which damps oscillations across steep directions and speeds up progress along flat ones.
+* **Adaptive step sizes** (Adam; Kingma & Ba, 2015) also track the squared gradients,
+  $\mathbf{v}_t = \beta_2\mathbf{v}_{t-1} + (1-\beta_2)\mathbf{g}_t^2$, and divide the update
+  coordinate-wise by $\sqrt{\hat{\mathbf{v}}_t} + \epsilon$ (hats denote bias-corrected averages):
+  $\boldsymbol\theta_{t+1} = \boldsymbol\theta_t - \eta\,\hat{\mathbf{m}}_t / (\sqrt{\hat{\mathbf{v}}_t}+\epsilon)$.
+  Parameters with consistently small gradients still move at a reasonable speed.
+
+**Weight decay** shrinks weights towards zero to limit model complexity. With plain SGD, adding
+$\tfrac{\lambda}{2}\|\boldsymbol\theta\|^2$ to the loss and shrinking the weights directly are the
+same thing. With Adam they are not: an $L_2$ term in the loss would also be divided by
+$\sqrt{\hat{\mathbf v}_t}$, so parameters with large gradients would be regularized less.
+**AdamW** (Loshchilov & Hutter, 2019) *decouples* the two and applies the shrinkage separately:
+
+$$
+\boldsymbol\theta_{t+1} = \boldsymbol\theta_t - \eta\left(\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t}+\epsilon} + \lambda\,\boldsymbol\theta_t\right).
+$$
+
+AdamW is the standard optimizer for Transformers, and it also trains our CNN well, so both models use
+it (learning rate $10^{-3}$, $\lambda = 0.05$, as in DeiT; Touvron et al., 2021).
+
+**What not to decay.** Weight decay is meant for weight matrices and kernels. Biases, the scale and
+shift of BatchNorm and LayerNorm, the class token and the positional embedding are excluded: shrinking
+a normalization scale towards zero, or pulling every positional embedding towards the same vector, is
+not regularization but damage. The rule below (decay only tensors with at least two dimensions, minus
+the ViT's tokens) is the one used by `timm`, and it applies to both architectures alike.
+
+%% code
+#@save
+def param_groups(model: nn.Module, weight_decay: float) -> List[dict]:
+    """AdamW parameter groups: no weight decay on biases, norm parameters, class token
+    and positional embedding (anything with fewer than two dimensions, plus the ViT tokens)."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        skip = p.ndim <= 1 or name.endswith(("cls_token", "pos_embed"))
+        (no_decay if skip else decay).append(p)
+    return [{"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+%% code
+for name in ["cnn", "vit"]:
+    groups = param_groups(build_model(name), 0.05)
+    n_decay, n_free = (sum(p.numel() for p in g["params"]) for g in groups)
+    print(f"{name}: {n_decay:,} parameters with weight decay, {n_free:,} without")
+
+%% md
+## 4.3 Learning-rate warm-up and cosine decay
+
+The learning rate is the most important hyperparameter, and it should not be constant:
+
+* **Warm-up.** At initialization Adam's second-moment estimates are based on very few gradients and
+  can be unreliable, and Transformers in particular can diverge if the first steps are large. We
+  increase the learning rate linearly from almost 0 to its peak over the first 2 epochs.
+* **Cosine decay.** Large steps make fast progress early; small steps let the parameters settle into a
+  minimum late. The cosine schedule (Loshchilov & Hutter, 2017) decays the rate smoothly to 0:
+
+$$
+\eta_t = \eta_\text{max}\cdot\tfrac{1}{2}\left(1 + \cos\!\left(\pi\,\frac{t - t_\text{warm}}{T - t_\text{warm}}\right)\right), \qquad t \ge t_\text{warm}.
+$$
+
+The schedule is updated after every mini-batch (not every epoch), so there are no sudden jumps.
+
+%% code
+#@save
+def warmup_cosine(optimizer: torch.optim.Optimizer, warmup_steps: int,
+                  total_steps: int) -> torch.optim.lr_scheduler.LambdaLR:
+    """Per-iteration linear warm-up followed by cosine decay to zero."""
+    def factor(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / max(1, warmup_steps)
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+%% code
+steps_per_epoch, epochs = 352, 30
+opt = torch.optim.AdamW([nn.Parameter(torch.zeros(1))], lr=1e-3)
+sched = warmup_cosine(opt, 2 * steps_per_epoch, epochs * steps_per_epoch)
+lrs = []
+for _ in range(epochs * steps_per_epoch):
+    lrs.append(opt.param_groups[0]["lr"])
+    opt.step()
+    sched.step()
+fig, ax = plt.subplots(figsize=(6, 2.8))
+ax.plot(np.arange(len(lrs)) / steps_per_epoch, lrs)
+ax.set(xlabel="epoch", ylabel="learning rate", title="2 epochs warm-up, then cosine decay")
+fig.tight_layout()
+
+%% md
+## 4.4 The training loop
+
+A training run is fully described by a `TrainConfig`: which registered model to build with which
+keyword arguments, and every training hyperparameter. The config is frozen (immutable), so a run
+cannot be changed by accident after it starts, and it is saved next to the results.
+
+One **epoch** of training:
+
+1. `model.train()`: enable dropout and batch-statistics BatchNorm;
+2. for each mini-batch: forward pass, loss, `zero_grad`, `backward`, optimizer step, schedule step;
+3. record the loss and accuracy *averaged over the batches of the epoch* (the "online" training
+   accuracy; §4.6 explains why this number needs care).
+
+After each epoch, `evaluate` runs the validation set in `model.eval()` mode under `torch.no_grad()`.
+Optionally the loop uses **mixed precision** (`amp=True`): matrix products in 16-bit floats, which
+roughly doubles speed on modern GPUs, with a gradient scaler that prevents small gradients from
+underflowing. We keep it off for the small models and use it for the large pre-trained ones in
+Notebook 08.
+
+The Mixup/CutMix options are explained in §4.8.
+
+%% code
+#@save
+@dataclass(frozen=True)
+class TrainConfig:
+    """Everything that defines a training run (saved with every checkpoint)."""
+    model: str                                   # name in MODEL_REGISTRY
+    model_kwargs: Dict[str, object] = field(default_factory=dict)
+    epochs: int = 30
+    batch_size: int = 128
+    lr: float = 1e-3
+    weight_decay: float = 0.05
+    warmup_epochs: float = 2.0
+    augment: str = "crop-flip"                  # see build_transform
+    mix: str = "none"                           # 'none' | 'mixup' | 'cutmix'
+    mix_alpha: float = 1.0                      # Beta(alpha, alpha) for the mixing weight
+    label_smoothing: float = 0.0
+    subset: int = 0                             # 0 = all 45k training images
+    seed: int = 42
+    amp: bool = False
+
+    def build(self) -> nn.Module:
+        return build_model(self.model, **self.model_kwargs)
+
+%% code
+#@save
+def mix_batch(x: torch.Tensor, y: torch.Tensor, mode: str, alpha: float
+              ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Mixup or CutMix: returns (mixed images, labels a, labels b, weight of a)."""
+    lam = float(np.random.beta(alpha, alpha))
+    perm = torch.randperm(x.size(0), device=x.device)
+    if mode == "mixup":
+        return lam * x + (1 - lam) * x[perm], y, y[perm], lam
+    if mode == "cutmix":
+        h, w = x.shape[-2:]
+        rh, rw = int(round(h * math.sqrt(1 - lam))), int(round(w * math.sqrt(1 - lam)))
+        cy, cx = np.random.randint(h), np.random.randint(w)
+        y0, y1 = max(cy - rh // 2, 0), min(cy + rh - rh // 2, h)
+        x0, x1 = max(cx - rw // 2, 0), min(cx + rw - rw // 2, w)
+        out = x.clone()
+        out[..., y0:y1, x0:x1] = x[perm][..., y0:y1, x0:x1]
+        lam = 1 - (y1 - y0) * (x1 - x0) / (h * w)            # actual area kept
+        return out, y, y[perm], lam
+    raise ValueError(f"unknown mix mode {mode!r}")
+
+
+def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer, scheduler, scaler,
+                    cfg: TrainConfig) -> Dict[str, float]:
+    """One pass over the augmented training data in train mode (online loss and accuracy)."""
+    dev = next(model.parameters()).device
+    model.train()
+    correct, seen, loss_sum = 0.0, 0, 0.0
+    for x, y in loader:
+        x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+        if cfg.mix != "none":
+            x, ya, yb, lam = mix_batch(x, y, cfg.mix, cfg.mix_alpha)
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=scaler.is_enabled()):
+            logits = model(x)
+            if cfg.mix != "none":
+                loss = lam * F.cross_entropy(logits, ya, label_smoothing=cfg.label_smoothing) + \
+                    (1 - lam) * F.cross_entropy(logits, yb, label_smoothing=cfg.label_smoothing)
+            else:
+                loss = F.cross_entropy(logits, y, label_smoothing=cfg.label_smoothing)
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+        pred = logits.argmax(-1)
+        if cfg.mix != "none":
+            correct += (lam * (pred == ya).float() + (1 - lam) * (pred == yb).float()).sum().item()
+        else:
+            correct += (pred == y).sum().item()
+        seen += y.size(0)
+        loss_sum += loss.item() * y.size(0)
+    return {"loss": loss_sum / seen, "accuracy": correct / seen}
+
+
+@torch.no_grad()
+def predict(model: nn.Module, loader: DataLoader, train_mode: bool = False
+            ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Logits and labels for a whole loader (eval mode unless train_mode=True), on the CPU.
+
+    In train mode a deep copy is used, so BatchNorm running statistics of the caller's model
+    are not updated by the evaluation."""
+    dev = next(model.parameters()).device
+    if train_mode:
+        model = copy.deepcopy(model)
+    was_training = model.training
+    model.train(train_mode)
+    logits, labels = [], []
+    for x, y in loader:
+        logits.append(model(x.to(dev, non_blocking=True)).float().cpu())
+        labels.append(y)
+    model.train(was_training)
+    return torch.cat(logits), torch.cat(labels)
+
+
+def evaluate(model: nn.Module, loader: DataLoader, train_mode: bool = False) -> Dict[str, float]:
+    """Mean cross-entropy and accuracy (eval mode unless train_mode=True)."""
+    logits, labels = predict(model, loader, train_mode)
+    return {"loss": F.cross_entropy(logits, labels).item(),
+            "accuracy": (logits.argmax(-1) == labels).float().mean().item()}
+
+%% md
+`train_model` runs the whole protocol and writes three files per run:
+`results/<run>/config.json` (the config and the environment), `results/<run>/history.csv` (one row per
+epoch) and `results/<run>/summary.json` (final and best validation accuracy, training time, peak GPU
+memory). The final model (after the last epoch) is saved as `checkpoints/<run>.pt`. We report the
+**final** model rather than the epoch with the best validation accuracy: picking the best epoch would
+use the validation set for one more decision, and with a cosine schedule the last epoch is almost
+always the best anyway.
+
+`train_or_load` is what the later notebooks call: it returns a saved model if there is one (locally or
+from the GitHub release), and trains it otherwise. With `quick=True` it trains on 2,000 images for 2
+epochs and stores the run under a separate `_quick` name, so quick runs never overwrite real ones.
+
+%% code
+#@save
+RESULTS_DIR, CKPT_DIR = Path("results"), Path("checkpoints")
+RELEASE_URL = "https://github.com/ie582-fall2026/ie582-cnn-vs-vit-tutorial/releases/download/v1"
+
+
+def _sync() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def train_model(name: str, cfg: TrainConfig, verbose: bool = True) -> nn.Module:
+    """Train with the shared protocol; write logs to results/<name>/ and checkpoints/<name>.pt."""
+    set_seed(cfg.seed)
+    dev = get_device()
+    model = cfg.build().to(dev)
+    loaders = make_loaders(cfg.batch_size, cfg.augment, cfg.subset, cfg.seed)
+    steps = len(loaders["train"])
+    total = cfg.epochs * steps
+    warmup = min(int(cfg.warmup_epochs * steps), int(0.2 * total))
+    optimizer = torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr)
+    scheduler = warmup_cosine(optimizer, warmup, total)
+    scaler = torch.amp.GradScaler(dev.type, enabled=cfg.amp and dev.type == "cuda")
+    run_dir = RESULTS_DIR / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(
+        {"name": name, "config": dataclasses.asdict(cfg), "parameters": count_params(model),
+         "environment": environment_info(), "split_fingerprint": split_fingerprint()},
+        indent=2, default=str))
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    history = []
+    for epoch in range(1, cfg.epochs + 1):
+        lr = optimizer.param_groups[0]["lr"]
+        _sync()
+        t0 = time.perf_counter()
+        tr = train_one_epoch(model, loaders["train"], optimizer, scheduler, scaler, cfg)
+        _sync()
+        t1 = time.perf_counter()
+        va = evaluate(model, loaders["val"])
+        history.append({"epoch": epoch, "lr": lr, "train_loss": tr["loss"],
+                        "train_acc_online": tr["accuracy"], "val_loss": va["loss"],
+                        "val_acc": va["accuracy"], "train_seconds": t1 - t0})
+        if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == cfg.epochs):
+            print(f"[{name}] epoch {epoch:2d}/{cfg.epochs}  train loss {tr['loss']:.3f} "
+                  f"acc {tr['accuracy']:.3f} | val loss {va['loss']:.3f} acc {va['accuracy']:.3f} "
+                  f"| {t1 - t0:.1f} s")
+    pd.DataFrame(history).to_csv(run_dir / "history.csv", index=False)
+    peak = torch.cuda.max_memory_allocated() / 2 ** 20 if dev.type == "cuda" else None
+    summary = {"name": name, "parameters": count_params(model),
+               "final_val_acc": history[-1]["val_acc"],
+               "best_val_acc": max(h["val_acc"] for h in history),
+               "train_minutes": sum(h["train_seconds"] for h in history) / 60,
+               "peak_gpu_mb": peak, "device": environment_info().get("gpu", "cpu")}
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    CKPT_DIR.mkdir(exist_ok=True)
+    torch.save({"name": name, "config": dataclasses.asdict(cfg), "model": model.state_dict()},
+               CKPT_DIR / f"{name}.pt")
+    return model.eval()
+
+
+def load_model(name: str) -> nn.Module:
+    """Load checkpoints/<name>.pt (downloading it from the release if necessary)."""
+    path = CKPT_DIR / f"{name}.pt"
+    if not path.exists():
+        CKPT_DIR.mkdir(exist_ok=True)
+        urllib.request.urlretrieve(f"{RELEASE_URL}/{name}.pt", path)
+    payload = torch.load(path, map_location=get_device(), weights_only=False)
+    cfg = TrainConfig(**payload["config"])
+    model = cfg.build().to(get_device())
+    model.load_state_dict(payload["model"])
+    return model.eval()
+
+
+def train_or_load(name: str, cfg: TrainConfig, quick: bool = False,
+                  retrain: bool = False) -> nn.Module:
+    """Return a trained model: load it (local file or release download) or train it."""
+    if quick:
+        name, cfg = name + "_quick", replace(cfg, epochs=2, subset=2000)
+    if not retrain and not quick:
+        try:
+            model = load_model(name)
+            print(f"[{name}] loaded saved model")
+            return model
+        except (OSError, urllib.error.URLError) as err:
+            print(f"[{name}] no saved model ({type(err).__name__}); training it now")
+    return train_model(name, cfg)
+
+
+def load_history(name: str) -> pd.DataFrame:
+    return pd.read_csv(RESULTS_DIR / name / "history.csv")
+
+
+def load_summary(name: str) -> dict:
+    return json.loads((RESULTS_DIR / name / "summary.json").read_text())
+
+%% md
+## 4.5 Training the two baselines
+
+Each run takes a few minutes on a recent GPU (about 2 minutes each on an RTX A6000; roughly
+4–6 times longer on a free Colab T4). Set `QUICK = True` in the setup cell for a two-minute version.
+
+%% code
+#@save
+BASELINES = {
+    "cnn": TrainConfig(model="cnn"),
+    "vit_p4": TrainConfig(model="vit", model_kwargs={"patch_size": 4}),
+}
+
+
+def load_baselines(quick: bool = False, retrain: bool = False) -> Dict[str, nn.Module]:
+    """The two baseline models of Notebook 04 (loaded, downloaded or trained)."""
+    return {name: train_or_load(name, cfg, quick=quick, retrain=retrain)
+            for name, cfg in BASELINES.items()}
+
+%% code
+models = load_baselines(quick=QUICK, retrain=RETRAIN)
+
+%% code
+#@save
+def plot_histories(names: Sequence[str], labels: Optional[Sequence[str]] = None) -> plt.Figure:
+    """Loss and accuracy curves (online training vs validation) of saved runs."""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3.6))
+    for i, name in enumerate(names):
+        h = load_history(name)
+        lab = labels[i] if labels else name
+        axes[0].plot(h.epoch, h.train_loss, "--", color=f"C{i}", label=f"{lab} train (online)")
+        axes[0].plot(h.epoch, h.val_loss, "-", color=f"C{i}", label=f"{lab} validation")
+        axes[1].plot(h.epoch, h.train_acc_online, "--", color=f"C{i}", label=f"{lab} train (online)")
+        axes[1].plot(h.epoch, h.val_acc, "-", color=f"C{i}", label=f"{lab} validation")
+    axes[0].set(xlabel="epoch", ylabel="cross-entropy", title="loss")
+    axes[1].set(xlabel="epoch", ylabel="accuracy", title="accuracy")
+    axes[1].legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+%% code
+run_names = [n + ("_quick" if QUICK else "") for n in BASELINES]
+plot_histories(run_names, ["CNN", "ViT p=4"]);
+pd.DataFrame([load_summary(n) for n in run_names]).set_index("name").round(4)
+
+%% md
+On the same data and with the same recipe, the CNN reaches 90.1% validation accuracy and the ViT
+79.7%, a gap of about ten percentage points. The CNN is ahead from the first epoch (52% vs 38% after
+one epoch, 76% vs 55% after five) and never gives up the lead. With 45,000 training images
+and about a million parameters each, the architecture that builds in locality learns faster and
+generalizes better. Whether that gap is fundamental or a matter of data scale is the subject of
+Notebook 08.
+
+## 4.6 Reading the curves: a diagnostic
+
+Look at the ViT's dashed (training) and solid (validation) accuracy curves. In 27 of the 30 epochs
+the reported *training* accuracy is **below** the validation accuracy (for the CNN this happens only in
+the first epoch). That seems paradoxical: a model is
+supposed to do better on the data it was fitted to. But the two numbers are not measured under the
+same conditions. The online training accuracy differs from the validation accuracy in three ways:
+
+1. **Augmented inputs.** Training images are randomly cropped (with black borders) and flipped;
+   validation images are clean.
+2. **Train mode.** During training, dropout is active (ViT) and BatchNorm uses batch statistics
+   (CNN); validation runs in eval mode.
+3. **Moving weights.** The online number averages over all batches of the epoch, i.e. over the
+   weights at every step of the epoch; the validation number uses the final weights of the epoch.
+   While the model is still improving, the average lags behind.
+
+A gap between training and validation accuracy therefore says nothing about over- or underfitting
+until the conditions are matched. We separate the three effects by evaluating the final models in
+several settings, changing one factor at a time.
+
+%% code
+diag_loaders = make_loaders(batch_size=256, subset=2000 if QUICK else 0)
+rows = []
+for name, model in models.items():
+    rows.append({
+        "model": name,
+        "online train acc (last epoch, log)": load_history(name + ("_quick" if QUICK else "")).train_acc_online.iloc[-1],
+        "train, augmented, train mode": evaluate(model, diag_loaders["train"], train_mode=True)["accuracy"],
+        "train, augmented, eval mode": evaluate(model, diag_loaders["train"])["accuracy"],
+        "train, clean, eval mode": evaluate(model, diag_loaders["train_clean"])["accuracy"],
+        "validation, clean, eval mode": evaluate(model, diag_loaders["val"])["accuracy"],
+        "validation, clean, train mode": evaluate(model, diag_loaders["val"], train_mode=True)["accuracy"],
+    })
+diag = pd.DataFrame(rows).set_index("model").T.round(4)
+diag
+
+%% md
+Reading the table from top to bottom (one change per row):
+
+* *Online log → train, augmented, train mode*: same conditions, but the fixed final weights instead
+  of an average over the epoch. In the last epoch the learning rate is almost zero and the weights
+  barely move, so the two agree to within 0.4 points (ViT 80.2% vs 79.8%). Earlier in training, when
+  the model improves within each epoch, this lag is larger.
+* *Train mode → eval mode* on augmented images: switching off dropout raises the ViT from 79.8% to
+  82.1% (+2.3 points). For the CNN, replacing batch statistics by running statistics changes almost
+  nothing (98.4% vs 98.4%).
+* *Augmented → clean* training images: +1.4 points for the ViT (83.5%), +0.2 for the CNN (98.7%).
+* *Clean training → clean validation*, both in eval mode: this is the **generalization gap**, the only
+  like-for-like comparison. It is positive for both models: 3.8 points for the ViT (83.5% vs 79.7%) and
+  8.6 points for the CNN (98.7% vs 90.1%).
+
+So the "training below validation" pattern is produced by the measurement conditions, dropout and
+augmentation together (about 3.7 points for the ViT at the end of training), not by a model that
+generalizes better than it fits. Neither model is badly overfitting: the validation loss of both was
+still at or near its minimum at the end of training. The two models are in different regimes,
+however. The CNN fits 98.7% of its clean training images; the ViT fits only 83.5%, so with this budget
+it is limited by fitting (underfitting) more than by generalization. To decide between "more
+capacity or more epochs" and "more regularization", one would vary the epochs, the dropout and the
+augmentation, and watch the clean-train and validation curves together.
+
+## 4.7 How much does augmentation matter?
+
+Data augmentation injects prior knowledge (Notebook 00): translated and mirrored objects keep their
+class. A CNN already builds part of this knowledge into its architecture; a ViT does not. If inductive
+bias and data are substitutes, the ViT should lose more than the CNN when augmentation is removed. We
+retrain both models with `augment="none"` and everything else unchanged.
+
+%% code
+NO_AUG = {
+    "cnn_noaug": TrainConfig(model="cnn", augment="none"),
+    "vit_p4_noaug": TrainConfig(model="vit", model_kwargs={"patch_size": 4}, augment="none"),
+}
+for name, cfg in NO_AUG.items():
+    models[name] = train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN)
+
+%% code
+sfx = "_quick" if QUICK else ""
+plot_histories([f"cnn_noaug{sfx}", f"vit_p4_noaug{sfx}"], ["CNN, no aug.", "ViT, no aug."]);
+pd.DataFrame([{"model": m,
+               "with augmentation": load_summary(m + sfx)["final_val_acc"],
+               "without augmentation": load_summary(m + "_noaug" + sfx)["final_val_acc"]}
+              for m in ["cnn", "vit_p4"]]).set_index("model").assign(
+    drop=lambda d: d["with augmentation"] - d["without augmentation"]).round(4)
+
+%% md
+Without augmentation both models **overfit**. The CNN memorizes the training set (100% clean
+training accuracy, training loss 0.0005), and the validation loss of both models reaches its minimum
+around epoch 19–20 and then rises (CNN 0.50 → 0.52, ViT 0.80 → 0.87) while the training loss keeps
+falling. The ViT loses twice as much accuracy as the CNN (3.8 vs 1.9 points): the architecture with
+less built-in prior knowledge depends more on the prior knowledge supplied by augmentation, as the
+inductive-bias argument predicts. The comparison has limits: one seed per run, and absolute
+differences of a couple of points.
+
+## 4.8 Mixup and CutMix
+
+Two augmentations go beyond label-preserving transformations and *mix examples*:
+
+* **Mixup** (Zhang et al., 2018) blends two images and their labels:
+  $\tilde{\mathbf{x}} = \lambda\mathbf{x}_a + (1-\lambda)\mathbf{x}_b$,
+  $\tilde{\mathbf{t}} = \lambda\mathbf{e}_{y_a} + (1-\lambda)\mathbf{e}_{y_b}$, with
+  $\lambda \sim \operatorname{Beta}(\alpha,\alpha)$. The model is trained to behave linearly between
+  examples, which smooths the decision boundaries and reduces over-confidence.
+* **CutMix** (Yun et al., 2019) pastes a random rectangle from image $b$ into image $a$, and mixes the
+  labels in proportion to the area: $\lambda = 1 - \text{(box area)}/(HW)$. Every pixel is a real
+  pixel, and the model must recognize objects from partial evidence.
+
+Because the cross-entropy is linear in the target, the loss for a mixed target equals
+$\lambda\,\ell(\mathbf{o}, y_a) + (1-\lambda)\,\ell(\mathbf{o}, y_b)$, which is how `train_one_epoch`
+computes it. Both methods are standard in the recipes that made ViTs competitive on ImageNet-1k
+without extra data (DeiT; Touvron et al., 2021).
+
+%% code
+xb, yb = next(iter(make_loaders(batch_size=8, augment="none")["train_clean"]))
+np.random.seed(3)
+torch.manual_seed(3)
+xm, ya, yb2, lam_m = mix_batch(xb, yb, "mixup", 1.0)
+xc, _, yb3, lam_c = mix_batch(xb, yb, "cutmix", 1.0)
+titles = [f"{CIFAR10_CLASSES[a]}" for a in yb] + \
+    [f"{lam_m:.2f} {CIFAR10_CLASSES[a]}\n+ {1 - lam_m:.2f} {CIFAR10_CLASSES[b]}" for a, b in zip(ya, yb2)] + \
+    [f"{lam_c:.2f} {CIFAR10_CLASSES[a]}\n+ {1 - lam_c:.2f} {CIFAR10_CLASSES[b]}" for a, b in zip(yb, yb3)]
+show_images(list(xb) + list(xm) + list(xc), titles, ncols=8, scale=1.7);
+
+%% md
+(Rows: original, Mixup, CutMix. One $\lambda$ is drawn per batch, as in the reference
+implementations.) Mixing regularizes strongly, so it typically needs *more* epochs to pay off; at 30
+epochs on a small model the effect may be modest or even negative. We train both architectures with
+each method (on top of crop-and-flip) and compare.
+
+%% code
+MIX = {
+    "cnn_mixup": TrainConfig(model="cnn", mix="mixup", mix_alpha=0.8),
+    "cnn_cutmix": TrainConfig(model="cnn", mix="cutmix", mix_alpha=1.0),
+    "vit_p4_mixup": TrainConfig(model="vit", model_kwargs={"patch_size": 4}, mix="mixup", mix_alpha=0.8),
+    "vit_p4_cutmix": TrainConfig(model="vit", model_kwargs={"patch_size": 4}, mix="cutmix", mix_alpha=1.0),
+}
+for name, cfg in MIX.items():
+    models[name] = train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN)
+
+%% code
+plot_histories([f"vit_p4{sfx}", f"vit_p4_mixup{sfx}", f"vit_p4_cutmix{sfx}"],
+               ["ViT", "ViT + Mixup", "ViT + CutMix"]);
+
+%% md
+With mixing, the online training accuracy is computed against the mixed labels and stays far below
+the validation accuracy in every epoch (last epoch: ViT 57% with Mixup and 49% with CutMix, against
+76% and 74% validation accuracy). This is expected and is another reminder that the training curve
+must be read with its measurement conditions in mind.
+
+At this budget, mixing does not help. The CNN loses 0.4 points with either method (89.7% vs 90.1%),
+and the ViT loses 3.9 points with Mixup (75.8%) and 6.0 points with CutMix (73.7%). This fits the
+diagnosis of §4.6: the ViT is still limited by fitting, and adding regularization to a model that
+underfits makes it worse. Recipes that use Mixup and CutMix for ViTs (DeiT) train for hundreds of
+epochs, where the extra regularization has time to pay off.
+
+## 4.9 Results
+
+All runs of this notebook, with the final validation accuracy (eval mode, clean validation images),
+the accuracy on the clean training images (to show the generalization gap), training time and peak
+GPU memory. The test set has not been used.
+
+%% code
+ALL = {**BASELINES, **NO_AUG, **MIX}
+table = []
+clean = make_loaders(batch_size=256, subset=2000 if QUICK else 0)["train_clean"]
+for name in ALL:
+    s = load_summary(name + sfx)
+    table.append({"run": name, "params": s["parameters"],
+                  "train acc (clean, eval)": evaluate(models[name], clean)["accuracy"],
+                  "val acc (final)": s["final_val_acc"],
+                  "train min": s["train_minutes"], "peak GPU MB": s["peak_gpu_mb"]})
+results_04 = pd.DataFrame(table).set_index("run")
+results_04["gap"] = results_04["train acc (clean, eval)"] - results_04["val acc (final)"]
+results_04.round(4)
+
+%% md
+## Summary
+
+* Both models are trained with one recipe: AdamW ($10^{-3}$, weight decay 0.05 on weight matrices
+  only), 2-epoch warm-up and cosine decay, 30 epochs, batch 128, crop-and-flip augmentation.
+* The CNN reaches 90.1% validation accuracy, the ViT 79.7%, at about the same parameter count.
+* Online training accuracy is measured on augmented images, in train mode, with moving weights. It
+  can be lower than validation accuracy without any paradox. Compare clean training and validation
+  accuracy in eval mode to measure the generalization gap (CNN 8.6 points, ViT 3.8 points).
+* With this budget the ViT underfits (83.5% clean training accuracy); the CNN nearly memorizes its
+  training data.
+* Removing augmentation causes overfitting in both models and costs the ViT twice as much as the CNN;
+  Mixup and CutMix hurt at 30 epochs, especially the ViT.
+
+## References
+
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, Ch. 12 (optimization algorithms: momentum, Adam, learning-rate scheduling), §3.7 (weight decay). https://d2l.ai
+* I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*, Ch. 7 (regularization) and Ch. 8 (optimization). MIT Press, 2016.
+* D. P. Kingma, J. Ba. Adam: A method for stochastic optimization. *ICLR*, 2015.
+* I. Loshchilov, F. Hutter. Decoupled weight decay regularization (AdamW). *ICLR*, 2019; SGDR: stochastic gradient descent with warm restarts. *ICLR*, 2017.
+* H. Zhang, M. Cisse, Y. N. Dauphin, D. Lopez-Paz. mixup: Beyond empirical risk minimization. *ICLR*, 2018.
+* S. Yun et al. CutMix: Regularization strategy to train strong classifiers with localizable features. *ICCV*, 2019.
+* H. Touvron et al. Training data-efficient image transformers & distillation through attention. *ICML*, 2021.
+* P. Micikevicius et al. Mixed precision training. *ICLR*, 2018.

@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_spt_lsa",
+  "parameters": 1249838,
+  "final_val_acc": 0.7573999762535095,
+  "best_val_acc": 0.7590000033378601,
+  "train_minutes": 2.7073848192735266,
+  "peak_gpu_mb": 579.634765625,
+  "device": "NVIDIA RTX A6000"
+}

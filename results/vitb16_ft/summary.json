@@ -1,0 +1,9 @@
+{
+  "name": "vitb16_ft",
+  "parameters": 85806346,
+  "final_val_acc": 0.9814000129699707,
+  "best_val_acc": 0.9814000129699707,
+  "train_minutes": 5.699557406664826,
+  "peak_gpu_mb": 5915.0166015625,
+  "device": "NVIDIA RTX A6000"
+}

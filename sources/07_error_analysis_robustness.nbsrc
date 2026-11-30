@@ -1,0 +1,764 @@
+%% md
+# 7. Error Analysis, Calibration and Robustness
+
+Accuracy is one number. Two models with similar accuracy can make very different mistakes, be
+differently honest about their uncertainty, and break in different ways when the input changes. This
+notebook looks behind the accuracy of the two baselines: *which* images they get wrong, whether their
+confidence can be trusted, and how they react to common image corruptions and to the removal of high
+or low spatial frequencies.
+
+**Outline.** 7.1 Finally, the test set · 7.2 Confusion matrices · 7.3 Where the two models disagree ·
+7.4 Confident mistakes · 7.5 Calibration · 7.6 Temperature scaling · 7.7 Common corruptions ·
+7.8 The frequency view · 7.9 Fourier sensitivity maps
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+models = load_baselines(quick=QUICK, retrain=RETRAIN)
+NAMES = {"cnn": "CNN", "vit_p4": "ViT p=4"}
+
+%% md
+## 7.1 Finally, the test set
+
+Every decision so far (architecture, recipe, number of epochs, which model to report) was made with
+the training and validation splits. Only now, with nothing left to tune, do we evaluate on the
+official 10,000 test images. If we had looked at test accuracy while making those decisions, each
+look would have been a small act of fitting to the test set, and the reported number would be
+optimistic. From here on the test set is used for *analysis*: we do not go back and change a model
+because of what we see.
+
+The test images come from the same distribution as the training images, so test accuracy should be
+close to validation accuracy; the difference is the sampling noise of a finite set (for 10,000 images
+and accuracy near 0.8 the standard error is about $\sqrt{0.8 \cdot 0.2/10^4} \approx 0.4$ percentage
+points) plus whatever optimism the validation-based decisions introduced.
+
+%% code
+#@save
+@torch.no_grad()
+def predict_tensor(model: nn.Module, images: torch.Tensor, batch_size: int = 500) -> torch.Tensor:
+    """Logits (on the CPU) of a model in eval mode for a tensor of raw images [n, 3, H, W]."""
+    dev = next(model.parameters()).device
+    model.eval()
+    return torch.cat([model(images[i:i + batch_size].to(dev)).float().cpu()
+                      for i in range(0, len(images), batch_size)])
+
+
+def load_split_tensors(split: str, max_samples: int = 0) -> Tuple[torch.Tensor, torch.Tensor]:
+    """All images and labels of the 'val' or 'test' split as two tensors (fixed order)."""
+    xs, ys = zip(*make_eval_loader(split, max_samples=max_samples))
+    return torch.cat(xs), torch.cat(ys)
+
+%% code
+x_test, y_test = load_split_tensors("test")
+x_val, y_val = load_split_tensors("val")
+logits_test = {n: predict_tensor(m, x_test) for n, m in models.items()}
+logits_val = {n: predict_tensor(m, x_val) for n, m in models.items()}
+for n in models:
+    acc_t = (logits_test[n].argmax(-1) == y_test).float().mean().item()
+    acc_v = (logits_val[n].argmax(-1) == y_val).float().mean().item()
+    print(f"{NAMES[n]:8s} validation accuracy {acc_v:.4f} | test accuracy {acc_t:.4f}")
+
+%% md
+The CNN reaches 90.4% on the test set (90.1% on validation), the ViT 78.2% (79.7% on validation).
+The CNN's two numbers agree within the sampling noise. The ViT loses 1.6 points from validation to
+test, about twice the combined standard error of the two estimates: a reminder that a single
+validation split of 5,000 images is itself a noisy measurement. The gap between the architectures,
+12 points, is far larger than either effect.
+
+%% md
+The other models trained in Notebooks 04 and 05 can be evaluated the same way. The cell below loads
+any of them that is available (on disk or from the release) and skips the rest.
+
+%% code
+OTHER_RUNS = ["cnn_noaug", "vit_p4_noaug", "cnn_mixup", "cnn_cutmix", "vit_p4_mixup",
+              "vit_p4_cutmix", "vit_p4_nopos", "vit_p2", "vit_p8"]
+other = {}
+if not QUICK:
+    for name in OTHER_RUNS:
+        try:
+            other[name] = load_model(name)
+        except (OSError, urllib.error.URLError, KeyError) as err:
+            print(f"{name}: not available ({type(err).__name__})")
+other_rows = []
+for name, m in other.items():
+    lg = predict_tensor(m, x_test)
+    other_rows.append({"run": name, "test acc": (lg.argmax(-1) == y_test).float().mean().item()})
+pd.DataFrame(other_rows).set_index("run").round(4) if other_rows else "no other runs available"
+
+%% md
+On the test set every variant keeps the ordering seen on validation: no CNN variant falls below
+89.6%, and no ViT variant reaches 77%. Removing augmentation costs the CNN 2.4 points and the
+ViT 2.7. Among the ViT ablations of Notebook 05, removing the positional embedding (70.2%) and
+moving to $p = 8$ (69.0%) cost the most, while $p = 2$ (76.2%) does not beat $p = 4$ despite five
+times the computation. Mixup and CutMix do not improve test accuracy for either model within 30
+epochs.
+
+%% md
+## 7.2 Confusion matrices
+
+A **confusion matrix** $\mathbf{C}$ counts, for every true class $i$ and predicted class $j$, how
+many test images of class $i$ were predicted as $j$. Normalizing each row by the number of images of
+class $i$ gives the per-class recall on the diagonal and the error profile off the diagonal. It
+answers the question accuracy hides: *which* classes are confused with which.
+
+%% code
+#@save
+def confusion_matrix(pred: torch.Tensor, labels: torch.Tensor, k: int = 10) -> torch.Tensor:
+    """Counts [k, k]: rows = true class, columns = predicted class."""
+    return torch.bincount(labels * k + pred, minlength=k * k).reshape(k, k)
+
+
+def plot_confusion(cm: torch.Tensor, ax: plt.Axes, title: str) -> None:
+    """Row-normalized confusion matrix with percentages."""
+    cmn = (cm / cm.sum(1, keepdim=True)).numpy()
+    ax.imshow(cmn, cmap="Blues", vmin=0, vmax=1)
+    for i in range(cmn.shape[0]):
+        for j in range(cmn.shape[1]):
+            ax.text(j, i, f"{100 * cmn[i, j]:.0f}", ha="center", va="center", fontsize=7,
+                    color="white" if cmn[i, j] > 0.5 else "black")
+    ax.set_xticks(range(10))
+    ax.set_xticklabels(CIFAR10_CLASSES, rotation=60, fontsize=8)
+    ax.set_yticks(range(10))
+    ax.set_yticklabels(CIFAR10_CLASSES, fontsize=8)
+    ax.set(xlabel="predicted", ylabel="true", title=title)
+
+%% code
+cms = {n: confusion_matrix(logits_test[n].argmax(-1), y_test) for n in models}
+fig, axes = plt.subplots(1, 2, figsize=(13, 5.8))
+for ax, n in zip(axes, models):
+    plot_confusion(cms[n], ax, f"{NAMES[n]} (row-normalized, %)")
+fig.tight_layout()
+
+%% code
+per_class = pd.DataFrame({NAMES[n]: (cms[n].diag() / cms[n].sum(1)).numpy() for n in models},
+                         index=CIFAR10_CLASSES)
+per_class["difference (CNN - ViT)"] = per_class["CNN"] - per_class["ViT p=4"]
+print("Per-class accuracy (recall) on the test set:")
+display(per_class.round(3))
+for n in models:
+    off = cms[n].clone().float()
+    off.fill_diagonal_(0)
+    top = off.flatten().topk(5)
+    pairs = [f"{CIFAR10_CLASSES[i // 10]} -> {CIFAR10_CLASSES[i % 10]} ({int(v)})"
+             for v, i in zip(top.values, top.indices)]
+    print(f"{NAMES[n]} most frequent confusions: " + "; ".join(pairs))
+
+%% md
+Both models are worst on cat (CNN 81.5%, ViT 55.9%) and best on the vehicles, and for both the
+largest off-diagonal cells are cat→dog and dog→cat: the CNN makes 77 and 72 such errors, the ViT 202
+and 117. The ViT is not uniformly weaker, though. Its deficit is largest on cat (25.6 points) and deer
+(21.8), and smallest on truck, automobile and horse (6–7 points). Its distinctive errors are
+deer→horse (105) and deer→bird (93), confusions that barely appear in the CNN's top list. Most of the gap
+sits in the animal classes (horse excepted: 7 points). A plausible reading, not tested here, is that
+these classes are told apart by local details (ears, antlers, fur texture) more than by global shape
+or colour, and local detail is what the model without built-in locality learns least well.
+
+## 7.3 Where the two models disagree
+
+Two classifiers with accuracies $a_1$ and $a_2$ could in principle make the same mistakes (nested
+errors) or completely different ones. Splitting the test set into four groups shows which is closer to
+the truth. If errors were independent, the expected fraction of images both models get wrong would be
+$(1-a_1)(1-a_2)$; a much larger observed fraction means the two models find the same images hard.
+
+%% code
+right = {n: logits_test[n].argmax(-1) == y_test for n in models}
+groups = {
+    "both right": right["cnn"] & right["vit_p4"],
+    "only CNN right": right["cnn"] & ~right["vit_p4"],
+    "only ViT right": ~right["cnn"] & right["vit_p4"],
+    "both wrong": ~right["cnn"] & ~right["vit_p4"],
+}
+for g, mask in groups.items():
+    print(f"{g:15s} {mask.sum().item():5d} images ({100 * mask.float().mean():.1f}%)")
+err = {n: 1 - right[n].float().mean().item() for n in models}
+print(f"\nboth wrong if errors were independent: {100 * err['cnn'] * err['vit_p4']:.1f}%")
+same_wrong = (groups["both wrong"] & (logits_test["cnn"].argmax(-1) == logits_test["vit_p4"].argmax(-1)))
+print(f"both wrong with the same wrong class: {same_wrong.sum().item()} of "
+      f"{groups['both wrong'].sum().item()}")
+
+%% code
+def show_group(mask: torch.Tensor, n_show: int = 10, title: str = "") -> None:
+    idx = mask.nonzero().flatten()[:n_show]
+    titles = [f"true {CIFAR10_CLASSES[y_test[i]]}\nCNN {CIFAR10_CLASSES[logits_test['cnn'][i].argmax()]}"
+              f"\nViT {CIFAR10_CLASSES[logits_test['vit_p4'][i].argmax()]}" for i in idx]
+    fig = show_images([x_test[i] for i in idx], titles, ncols=n_show, scale=1.5)
+    fig.suptitle(title, y=1.02)
+
+
+show_group(groups["only CNN right"], title="Only the CNN is right")
+show_group(groups["only ViT right"], title="Only the ViT is right")
+show_group(groups["both wrong"], title="Both models are wrong")
+
+%% md
+Both models are wrong on 6.3% of the test images, three times the 2.1% expected if their errors were
+independent, and on 348 of those 627 images they even agree on the same wrong class. There is a shared
+core of hard images that neither inductive bias resolves. The asymmetry is large: the CNN alone is
+right on 15.6% of the images, the ViT alone on only 3.3%. The ViT's errors are therefore mostly a
+superset of the CNN's, and an ensemble has little to gain. Averaging the two models' probabilities
+gives 90.57%, only 0.15 points above the CNN alone.
+
+%% code
+ens = (logits_test["cnn"].softmax(-1) + logits_test["vit_p4"].softmax(-1)) / 2
+print(f"ensemble (average of probabilities) test accuracy: "
+      f"{(ens.argmax(-1) == y_test).float().mean():.4f}")
+print(f"CNN alone: {right['cnn'].float().mean():.4f}")
+
+%% md
+## 7.4 Confident mistakes
+
+A wrong prediction made with 40% confidence is a near miss; one made with 99% confidence is a
+failure of a different kind. We rank each model's test errors by the probability it assigned to its
+(wrong) predicted class, $\max_k \hat{y}_k$, and look at the 30 most confident ones.
+
+%% code
+#@save
+def top_confident_errors(logits: torch.Tensor, labels: torch.Tensor, k: int = 30) -> torch.Tensor:
+    """Indices of the k wrong predictions with the highest max-softmax probability."""
+    probs = logits.softmax(-1)
+    conf, pred = probs.max(-1)
+    wrong = (pred != labels).nonzero().flatten()
+    return wrong[conf[wrong].argsort(descending=True)[:k]]
+
+%% code
+for n in models:
+    idx = top_confident_errors(logits_test[n], y_test, 30)
+    probs = logits_test[n].softmax(-1)
+    titles = [f"{CIFAR10_CLASSES[y_test[i]]} -> {CIFAR10_CLASSES[probs[i].argmax()]}\n"
+              f"{probs[i].max():.3f}" for i in idx]
+    fig = show_images([x_test[i] for i in idx], titles, ncols=10, scale=1.5)
+    fig.suptitle(f"{NAMES[n]}: 30 most confident test errors (true -> predicted, confidence)", y=1.01)
+
+%% md
+**How to categorize failures.** Going through such a grid by hand is one of the most informative
+things one can do with a classifier. A useful procedure is to define categories *before* looking at
+the second model, assign every image to one category, and count:
+
+* **ambiguous or wrong label**: a human could reasonably give the predicted class, or the label itself
+  looks wrong (CIFAR-10 has a small number of known label errors; Northcutt et al., 2021);
+* **small or occluded object**: the object covers a small part of the image or is cut off;
+* **background or context**: the prediction matches the background (sky for airplane, water for ship,
+  grass for deer or horse) rather than the object;
+* **fine-grained confusion**: visually similar classes (cat/dog, automobile/truck);
+* **unusual appearance**: atypical colour, pose or viewpoint.
+
+**What the two grids show.** Every one of these 60 errors is made with confidence of at least 0.986
+(the CNN's are all at 0.998 or above). By true → predicted pair:
+
+* **CNN.** Fifteen errors are between animal classes, six of them cat↔dog (mostly close-ups of a
+  face or a curled-up body). Eleven are between vehicle classes, often ship→airplane: several are
+  sailboats or boats against a pale, empty sky, where the background resembles a typical airplane
+  image. Four cross the animal/vehicle boundary, and some have visible context: a cat next to a
+  computer monitor (→ truck), a toy-like yellow airplane lying on grass (→ frog), a seagull in flight
+  against a grey sky (→ airplane).
+* **ViT.** Eleven of its 30 predictions are *horse*: seven deer, two dogs, a cat and a bird, mostly
+  brown four-legged animals standing on grass or earth. In at least one deer image the antlers are
+  clearly visible, which a horse never has. Seventeen errors are between animals and eleven between
+  vehicles (automobile↔truck, ship↔automobile, ship↔airplane). No cat↔dog error appears among the 30,
+  although cat→dog is the ViT's most frequent confusion overall: the most *frequent* error and the most
+  *confident* error are different things.
+* **Shared images.** At least two images appear in both grids. The first CNN error, labelled *cat*,
+  shows what looks to a human like a green frog; both models call it frog with near-certainty, so
+  this is most likely a label error, not a model error. A red vehicle with a ladder, labelled
+  *automobile*, is called truck by both.
+
+Thirty images per model is a small sample. These counts suggest hypotheses, for example that the ViT
+leans on coarse colour and body shape where the CNN uses finer detail, or that a few labels are wrong.
+They do not establish them; a targeted experiment (accuracy on deer images with the background
+replaced, or on a relabelled subset) would be needed. The extreme confidences also lead directly to
+the question of calibration.
+
+## 7.5 Calibration
+
+A classifier is **calibrated** if its confidence matches its accuracy: among all predictions made
+with confidence 0.8, about 80% should be correct. Formally, with $\hat{p} = \max_k \hat{y}_k$ and
+$\hat{y} = \arg\max_k \hat{y}_k$, perfect calibration means
+$P(\hat{y} = y \mid \hat{p} = p) = p$ for all $p$.
+
+We estimate this by grouping the test predictions into $M$ equal-width confidence bins $B_m$ and
+comparing each bin's accuracy with its average confidence. The **reliability diagram** plots the two
+against each other, and the **expected calibration error** (Naeini et al., 2015; Guo et al., 2017)
+summarizes the gap:
+
+$$
+\mathrm{ECE} = \sum_{m=1}^{M} \frac{|B_m|}{n}\,\big|\operatorname{acc}(B_m) - \operatorname{conf}(B_m)\big| .
+$$
+
+The negative log-likelihood (NLL, the test cross-entropy) measures calibration and accuracy together:
+confident wrong predictions are penalized heavily. Modern neural networks trained to minimize
+cross-entropy tend to be **over-confident**: once the training loss is small, the network can keep
+reducing it by scaling up its logits, which makes predictions more extreme without making them more
+accurate (Guo et al., 2017).
+
+%% code
+#@save
+def expected_calibration_error(probs: torch.Tensor, labels: torch.Tensor, n_bins: int = 15
+                               ) -> Tuple[float, Dict[str, np.ndarray]]:
+    """ECE with equal-width confidence bins; also returns per-bin accuracy, confidence, counts."""
+    conf, pred = probs.max(-1)
+    correct = (pred == labels).float()
+    edges = torch.linspace(0, 1, n_bins + 1)
+    bin_id = torch.bucketize(conf, edges[1:-1], right=True)
+    counts = torch.bincount(bin_id, minlength=n_bins).float()
+    acc = torch.bincount(bin_id, weights=correct, minlength=n_bins) / counts.clamp(min=1)
+    avg_conf = torch.bincount(bin_id, weights=conf, minlength=n_bins) / counts.clamp(min=1)
+    ece = ((counts / len(labels)) * (acc - avg_conf).abs()).sum().item()
+    return ece, {"acc": acc.numpy(), "conf": avg_conf.numpy(), "count": counts.numpy(),
+                 "edges": edges.numpy()}
+
+
+def reliability_diagram(probs: torch.Tensor, labels: torch.Tensor, ax: plt.Axes, title: str,
+                        n_bins: int = 15) -> float:
+    """Bar plot of per-bin accuracy against confidence; returns the ECE."""
+    ece, b = expected_calibration_error(probs, labels, n_bins)
+    centers = (b["edges"][:-1] + b["edges"][1:]) / 2
+    width = 1 / n_bins
+    mask = b["count"] > 0
+    ax.bar(centers[mask], b["acc"][mask], width=width, edgecolor="k", alpha=0.8, label="accuracy")
+    ax.bar(centers[mask], (b["conf"] - b["acc"])[mask], bottom=b["acc"][mask], width=width,
+           color="C3", alpha=0.35, edgecolor="C3", label="gap to confidence")
+    ax.plot([0, 1], [0, 1], "k--", lw=1)
+    ax.set(xlabel="confidence", ylabel="accuracy", xlim=(0, 1), ylim=(0, 1),
+           title=f"{title}\nECE = {100 * ece:.2f}%")
+    ax.legend(fontsize=7, loc="upper left")
+    return ece
+
+%% code
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.2))
+calib_rows = []
+for ax, n in zip(axes, models):
+    probs = logits_test[n].softmax(-1)
+    ece = reliability_diagram(probs, y_test, ax, NAMES[n])
+    calib_rows.append({"model": NAMES[n],
+                       "accuracy": (probs.argmax(-1) == y_test).float().mean().item(),
+                       "mean confidence": probs.max(-1).values.mean().item(),
+                       "ECE": ece, "NLL": F.cross_entropy(logits_test[n], y_test).item()})
+fig.tight_layout()
+pd.DataFrame(calib_rows).set_index("model").round(4)
+
+%% md
+Bars below the diagonal mean over-confidence (the model claims more than it delivers), bars above
+mean under-confidence. Both models are **over-confident** in almost every bin. The CNN's mean
+confidence is 94.8% against an accuracy of 90.4%, the ViT's 82.9% against 78.2%. The ECEs are
+similar (4.4% and 4.8%), but their shapes differ. The CNN's gap is largest at intermediate
+confidence (in the 0.7–0.9 bins accuracy is 10–20 points below confidence), while the ViT's gap is
+smaller and more even across bins. The NLL (0.34 vs 0.64) mostly reflects the accuracy difference.
+
+## 7.6 Temperature scaling
+
+The simplest fix (Guo et al., 2017) divides all logits by one scalar **temperature** $T > 0$ before
+the softmax: $\hat{\mathbf{y}} = \operatorname{softmax}(\mathbf{o}/T)$. $T > 1$ softens over-confident
+predictions, $T < 1$ sharpens under-confident ones. Because dividing by $T$ never changes which logit
+is largest, **accuracy is unchanged**; only the confidence moves. $T$ is fitted by minimizing the NLL
+on the *validation* split (never the test split), then applied to the test logits. We optimize
+$\log T$ so that $T$ stays positive.
+
+%% code
+#@save
+def fit_temperature(logits: torch.Tensor, labels: torch.Tensor, max_iter: int = 100) -> float:
+    """Temperature T minimizing the NLL of softmax(logits / T); fit on held-out data."""
+    log_t = torch.zeros(1, requires_grad=True)
+    opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=max_iter, line_search_fn="strong_wolfe")
+
+    def closure():
+        opt.zero_grad()
+        loss = F.cross_entropy(logits / log_t.exp(), labels)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return log_t.exp().item()
+
+%% code
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.2))
+ts_rows = []
+for ax, n in zip(axes, models):
+    T = fit_temperature(logits_val[n], y_val)
+    for name, lg in [("before", logits_test[n]), ("after", logits_test[n] / T)]:
+        probs = lg.softmax(-1)
+        ece, _ = expected_calibration_error(probs, y_test)
+        ts_rows.append({"model": NAMES[n], "temperature": T, "scaling": name,
+                        "accuracy": (probs.argmax(-1) == y_test).float().mean().item(),
+                        "ECE": ece, "NLL": F.cross_entropy(lg, y_test).item()})
+    reliability_diagram((logits_test[n] / T).softmax(-1), y_test, ax,
+                        f"{NAMES[n]} after temperature scaling (T = {T:.2f})")
+fig.tight_layout()
+pd.DataFrame(ts_rows).set_index(["model", "scaling"]).round(4)
+
+%% md
+Both fitted temperatures are above 1 (CNN $T = 1.73$, ViT $T = 1.22$), confirming over-confidence,
+and the CNN needs the stronger correction. One parameter fitted on the 5,000 validation images cuts
+the test ECE from 4.4% to 0.8% for the CNN and from 4.8% to 1.3% for the ViT. NLL also drops
+(0.34 → 0.29 and 0.64 → 0.62), and accuracy is exactly unchanged.
+
+Mixup is often reported to improve calibration as a side effect of training on soft targets
+(Thulasidasan et al., 2019). The next cell compares the ECE of the Mixup and CutMix runs of
+Notebook 04, without any temperature scaling.
+
+%% code
+mix_rows = []
+for name in ["cnn_mixup", "vit_p4_mixup", "cnn_cutmix", "vit_p4_cutmix"]:
+    if name in other:
+        probs = predict_tensor(other[name], x_test).softmax(-1)
+        mix_rows.append({"run": name, "test acc": (probs.argmax(-1) == y_test).float().mean().item(),
+                         "mean confidence": probs.max(-1).values.mean().item(),
+                         "ECE": expected_calibration_error(probs, y_test)[0]})
+pd.DataFrame(mix_rows).set_index("run").round(4) if mix_rows else "Mixup/CutMix runs not available"
+
+%% md
+Mixing does not uniformly help. It overshoots for the CNN: with Mixup, its mean confidence falls to
+78.6% while accuracy stays at 90.3%, so the model is now strongly **under-confident** and its ECE
+rises to 11.7%, much worse than the baseline's 4.4% (CutMix: 10.4%). For the ViT, Mixup lowers the ECE
+slightly (4.8% → 4.0%) at a cost of 2.7 points of accuracy, and CutMix makes it under-confident
+(ECE 7.8%). Training on soft targets shrinks confidence, and whether that lands on the diagonal
+depends on how over-confident the model would otherwise have been. Temperature scaling, fitted after
+training, is the more reliable fix here.
+
+%% md
+## 7.7 Common corruptions
+
+Test images come from the same distribution as the training images. Deployed models do not have that
+luxury: cameras add noise, motion blurs, compression introduces artifacts. Hendrycks & Dietterich
+(2019) built **CIFAR-10-C**, the CIFAR-10 test set under 15 corruption types at 5 severities. We
+implement six of them directly on tensors in $[0,1]$, with severity parameters close to those of
+CIFAR-10-C:
+
+| corruption | operation | severity 1 → 5 |
+|---|---|---|
+| Gaussian noise | $x + \sigma\,\varepsilon$, $\varepsilon\sim\mathcal{N}(0, 1)$ | $\sigma$ = 0.04 … 0.10 |
+| Gaussian blur | convolution with a Gaussian kernel | $\sigma$ = 0.4 … 1.0 px |
+| contrast | $\bar{x} + c\,(x - \bar{x})$ | $c$ = 0.75 … 0.15 |
+| brightness | $x + c$ | $c$ = 0.05 … 0.30 |
+| JPEG | encode/decode at quality $q$ | $q$ = 80 … 40 |
+| pixelate | downsample by factor $c$, upsample (nearest) | $c$ = 0.95 … 0.65 |
+
+All results are clipped to $[0,1]$. None of these corruptions was seen during training (the training
+augmentation only crops and flips).
+
+%% code
+#@save
+def corrupt_gaussian_noise(x: torch.Tensor, severity: int, seed: int = 0) -> torch.Tensor:
+    sigma = [0.04, 0.06, 0.08, 0.09, 0.10][severity - 1]
+    g = torch.Generator(device=x.device).manual_seed(seed)
+    return (x + sigma * torch.randn(x.shape, generator=g, device=x.device)).clamp(0, 1)
+
+
+def gaussian_kernel1d(sigma: float) -> torch.Tensor:
+    radius = max(1, int(math.ceil(3 * sigma)))
+    t = torch.arange(-radius, radius + 1, dtype=torch.float32)
+    k = torch.exp(-0.5 * (t / sigma) ** 2)
+    return k / k.sum()
+
+
+def corrupt_gaussian_blur(x: torch.Tensor, severity: int) -> torch.Tensor:
+    sigma = [0.4, 0.6, 0.7, 0.8, 1.0][severity - 1]
+    k = gaussian_kernel1d(sigma).to(x.device)
+    r, c = len(k) // 2, x.size(1)
+    y = F.pad(x, (r, r, 0, 0), mode="reflect")
+    y = F.conv2d(y, k.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)      # horizontal
+    y = F.pad(y, (0, 0, r, r), mode="reflect")
+    y = F.conv2d(y, k.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)      # vertical
+    return y.clamp(0, 1)
+
+
+def corrupt_contrast(x: torch.Tensor, severity: int) -> torch.Tensor:
+    c = [0.75, 0.5, 0.4, 0.3, 0.15][severity - 1]
+    mean = x.mean(dim=(1, 2, 3), keepdim=True)
+    return (mean + c * (x - mean)).clamp(0, 1)
+
+
+def corrupt_brightness(x: torch.Tensor, severity: int) -> torch.Tensor:
+    c = [0.05, 0.1, 0.15, 0.2, 0.3][severity - 1]
+    return (x + c).clamp(0, 1)
+
+
+def corrupt_jpeg(x: torch.Tensor, severity: int) -> torch.Tensor:
+    from torchvision.io import decode_jpeg, encode_jpeg
+    q = [80, 65, 58, 50, 40][severity - 1]
+    out = []
+    for img in x.cpu():
+        data = encode_jpeg((img * 255).round().to(torch.uint8), quality=q)
+        out.append(decode_jpeg(data).float() / 255)
+    return torch.stack(out).to(x.device)
+
+
+def corrupt_pixelate(x: torch.Tensor, severity: int) -> torch.Tensor:
+    c = [0.95, 0.9, 0.85, 0.75, 0.65][severity - 1]
+    h, w = x.shape[-2:]
+    small = F.interpolate(x, size=(int(h * c), int(w * c)), mode="area")
+    return F.interpolate(small, size=(h, w), mode="nearest")
+
+
+CORRUPTIONS: Dict[str, Callable[[torch.Tensor, int], torch.Tensor]] = {
+    "gaussian noise": corrupt_gaussian_noise, "gaussian blur": corrupt_gaussian_blur,
+    "contrast": corrupt_contrast, "brightness": corrupt_brightness,
+    "jpeg": corrupt_jpeg, "pixelate": corrupt_pixelate,
+}
+
+%% code
+sample = x_test[:4]
+rows, titles = [], []
+for name, fn in CORRUPTIONS.items():
+    for s in [1, 3, 5]:
+        rows.append(fn(sample[:1], s)[0])
+        titles.append(f"{name}, s={s}")
+show_images(rows, titles, ncols=9, scale=1.6);
+
+%% md
+We evaluate both models on the first 2,000 test images (500 in quick mode) under every corruption and
+severity. Plotting accuracy *relative to clean accuracy* separates robustness from the fact that the
+two models start at different levels.
+
+%% code
+N_ROB = 500 if QUICK else 2000
+xr, yr = x_test[:N_ROB].to(device), y_test[:N_ROB]
+clean_acc = {n: (predict_tensor(m, xr).argmax(-1) == yr).float().mean().item() for n, m in models.items()}
+rob = []
+t0 = time.perf_counter()
+for cname, fn in CORRUPTIONS.items():
+    for s in range(1, 6):
+        xc = fn(xr, s)
+        for n, m in models.items():
+            acc = (predict_tensor(m, xc).argmax(-1) == yr).float().mean().item()
+            rob.append({"corruption": cname, "severity": s, "model": NAMES[n], "accuracy": acc,
+                        "relative": acc / clean_acc[n]})
+rob = pd.DataFrame(rob)
+print(f"clean accuracy on these {N_ROB} images:", {NAMES[n]: round(a, 4) for n, a in clean_acc.items()},
+      f"| {time.perf_counter() - t0:.0f} s")
+
+fig, axes = plt.subplots(1, len(CORRUPTIONS), figsize=(18, 3.2), sharey=True)
+for ax, cname in zip(axes, CORRUPTIONS):
+    for i, n in enumerate(models):
+        d = rob[(rob.corruption == cname) & (rob.model == NAMES[n])]
+        ax.plot([0] + d.severity.tolist(), [1.0] + d.relative.tolist(), "o-", color=f"C{i}",
+                label=NAMES[n])
+    ax.set(title=cname, xlabel="severity", xticks=range(6))
+axes[0].set_ylabel("accuracy / clean accuracy")
+axes[0].legend(fontsize=8)
+fig.tight_layout()
+
+%% code
+summary_rob = rob.groupby(["model", "corruption"]).accuracy.mean().unstack(0)
+summary_rob.loc["mean over corruptions"] = summary_rob.mean()
+summary_rob.round(3)
+
+%% md
+The answer depends on the corruption, and the two models split cleanly into two groups:
+
+* **The ViT degrades less under noise, blur, JPEG and (slightly) pixelation.** Gaussian noise is the
+  most striking case. At severity 5 the CNN keeps 29% of its clean accuracy and the ViT 61%. Averaged
+  over severities, the ViT is even better in *absolute* terms (59.7% vs 44.7%), despite starting 13
+  points lower. Blur (severity 5: 44% vs 60% retained) and JPEG (80% vs 92%) follow the same pattern.
+* **The CNN degrades less under contrast and brightness.** At contrast severity 3–4 the ViT falls much
+  faster (it keeps 65% and 42% of its accuracy, the CNN 86% and 72%). Brightness barely affects
+  either model, but the ViT loses a little more.
+
+Averaged over all corruptions and severities, the CNN is still more accurate (68.3% vs 62.8%), but
+relative to its clean accuracy it keeps less: 75% versus 81% for the ViT. Large-scale studies report
+that ViTs are more robust to common corruptions than CNNs (Bhojanapalli et al., 2021; Paul & Chen,
+2022). Our small from-scratch models reproduce this for the corruptions that add or remove fine detail,
+but not for the global intensity changes. Noise, blur and JPEG all act on high spatial frequencies,
+which motivates the next section.
+
+## 7.8 The frequency view
+
+Any image can be written as a sum of 2-D sinusoids via the **discrete Fourier transform**:
+
+$$
+\hat{X}[u, v] = \sum_{h=0}^{H-1}\sum_{w=0}^{W-1} X[h, w]\, e^{-2\pi i (uh/H + vw/W)} .
+$$
+
+After shifting the zero frequency to the centre (`fftshift`), coefficients near the centre describe
+slow, large-scale variation (overall colour, coarse shape), and coefficients far from the centre
+describe rapid variation (edges, texture, noise). Keeping only coefficients within a radius $r$ of the
+centre is a **low-pass** filter (a blurred image); keeping only those outside it is a **high-pass**
+filter (mostly edges and fine texture, invisible to a human at small radii).
+
+Wang et al. (2020) observed that CNNs can classify high-pass filtered images that look almost blank to
+humans: networks pick up high-frequency components correlated with the label. We filter every
+channel of the test images at several radii and measure accuracy. (The maximal radius in a
+$32\times32$ spectrum is $16\sqrt{2} \approx 22.6$.)
+
+%% code
+#@save
+def fourier_filter(images: torch.Tensor, radius: float, kind: str = "low") -> torch.Tensor:
+    """Keep spatial frequencies within ('low') or outside ('high') a radius around the zero
+    frequency (per channel, centred spectrum). Output is real and not clipped."""
+    h, w = images.shape[-2:]
+    fy = torch.arange(h, device=images.device) - h // 2
+    fx = torch.arange(w, device=images.device) - w // 2
+    dist = torch.sqrt(fy[:, None].float() ** 2 + fx[None, :].float() ** 2)
+    mask = (dist <= radius) if kind == "low" else (dist > radius)
+    spec = torch.fft.fftshift(torch.fft.fft2(images), dim=(-2, -1))
+    out = torch.fft.ifft2(torch.fft.ifftshift(spec * mask, dim=(-2, -1)))
+    return out.real
+
+%% code
+img = x_test[3:4]
+radii_show = [2, 4, 8, 12]
+rows = [img[0]] + [fourier_filter(img, r, "low")[0].clamp(0, 1) for r in radii_show]
+hp = [fourier_filter(img, r, "high")[0] for r in radii_show]
+rows += [img[0]] + [(h - h.min()) / (h.max() - h.min()) for h in hp]   # rescaled for display
+titles = ["original"] + [f"low-pass r={r}" for r in radii_show] + \
+         ["original"] + [f"high-pass r={r}\n(rescaled)" for r in radii_show]
+show_images(rows, titles, ncols=5, scale=1.8);
+
+%% code
+RADII = [1, 2, 4, 6, 8, 10, 12, 16, 20]
+freq = []
+for kind in ["low", "high"]:
+    for r in RADII:
+        xf = fourier_filter(xr, r, kind)
+        for n, m in models.items():
+            freq.append({"kind": kind, "radius": r, "model": NAMES[n],
+                         "accuracy": (predict_tensor(m, xf).argmax(-1) == yr).float().mean().item()})
+freq = pd.DataFrame(freq)
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.4), sharey=True)
+for ax, kind in zip(axes, ["low", "high"]):
+    for i, n in enumerate(models):
+        d = freq[(freq.kind == kind) & (freq.model == NAMES[n])]
+        ax.plot(d.radius, d.accuracy, "o-", color=f"C{i}", label=NAMES[n])
+    ax.axhline(0.1, color="gray", ls=":", lw=1)
+    ax.set(xlabel="radius r", title=f"{kind}-pass: keep frequencies "
+           f"{'<=' if kind == 'low' else '>'} r")
+axes[0].set_ylabel("accuracy")
+axes[0].legend(fontsize=8)
+fig.tight_layout()
+
+%% md
+The dotted line is chance (10%). The two panels tell a consistent story:
+
+* **Low-pass.** On blurred images the ViT is *more* accurate than the CNN, even though it is 13
+  points worse on clean ones. At $r = 6$ the ViT reaches 44.7% and the CNN 28.1%; at $r = 8$, 61.0%
+  vs 43.7%. The ViT has essentially reached its clean accuracy by $r = 12$ (74.8% of 77.3%). The CNN
+  overtakes it only at $r = 12$ and needs $r \approx 16$ (89.3%) to approach its clean 90.6%: a
+  substantial part of the CNN's advantage lives in the frequencies between radius 10 and 16.
+* **High-pass.** With only the frequencies above $r$, the CNN stays far above chance at radii where
+  the image is mostly fine texture: 52.3% at $r = 1$, 39.4% at $r = 6$, against 37.9% and 26.2% for
+  the ViT. Both drop to chance by $r = 16$.
+
+The CNN relies more on high-frequency information, the ViT more on low-frequency structure. This
+matches §7.7: noise adds high-frequency energy, and blur and JPEG remove it, so the model that leans
+on those frequencies (the CNN) is hurt more. It also suggests why the CNN is more accurate on clean
+images: the fine detail it exploits is genuinely predictive on CIFAR-10 (Wang et al., 2020), at the
+price of fragility when that detail is perturbed.
+
+## 7.9 Fourier sensitivity maps
+
+Yin et al. (2019) measured sensitivity frequency by frequency. For each frequency $(u, v)$ they build
+a unit-norm **Fourier basis image** $U_{u,v}$ (a single 2-D sinusoid), add it with norm $\epsilon$ to
+every test image, $\tilde{x} = \operatorname{clip}(x + \epsilon\, r\, U_{u,v})$ with a random sign
+$r = \pm 1$ per channel, and record the error rate. Plotting the error over $(u, v)$ gives a **heat map
+of where in the spectrum the model is fragile**: the centre of the map is low frequency, the corners
+the highest.
+
+We use a coarse grid (every second frequency, $16\times16$ cells), $\epsilon = 4$ in $L_2$ norm (on
+$[0,1]$ pixels, per channel), and 1,000 test images (200 in quick mode).
+
+%% code
+#@save
+def fourier_basis(h: int, w: int, u: int, v: int) -> torch.Tensor:
+    """Unit-L2-norm real 2-D sinusoid for centred frequency (u, v) on an h x w grid."""
+    spec = torch.zeros(h, w, dtype=torch.complex64)
+    spec[(u + h // 2) % h, (v + w // 2) % w] = 1.0
+    basis = torch.fft.ifft2(torch.fft.ifftshift(spec)).real
+    return basis / basis.norm()
+
+
+@torch.no_grad()
+def fourier_sensitivity(model: nn.Module, images: torch.Tensor, labels: torch.Tensor,
+                        eps: float = 4.0, step: int = 2, seed: int = 0) -> np.ndarray:
+    """Error rate when adding eps * (+/-) Fourier basis images, on a grid of centred frequencies."""
+    h, w = images.shape[-2:]
+    freqs = list(range(-h // 2, h // 2, step))
+    g = torch.Generator().manual_seed(seed)
+    signs = (torch.randint(0, 2, (len(images), 3, 1, 1), generator=g) * 2 - 1).float().to(images.device)
+    err = np.zeros((len(freqs), len(freqs)))
+    for i, u in enumerate(freqs):
+        for j, v in enumerate(freqs):
+            basis = fourier_basis(h, w, u, v).to(images.device)
+            x = (images + eps * signs * basis).clamp(0, 1)
+            err[i, j] = (predict_tensor(model, x).argmax(-1) != labels).float().mean().item()
+    return err
+
+%% code
+N_FS = 200 if QUICK else 1000
+xs, ys = x_test[:N_FS].to(device), y_test[:N_FS]
+t0 = time.perf_counter()
+heat = {n: fourier_sensitivity(m, xs, ys) for n, m in models.items()}
+print(f"Fourier sensitivity maps: {time.perf_counter() - t0:.0f} s")
+fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+ext = [-16, 16, 16, -16]
+for ax, n in zip(axes, models):
+    im = ax.imshow(heat[n], cmap="jet", vmin=0, vmax=1, extent=ext)
+    ax.set(title=f"{NAMES[n]}: error rate", xlabel="horizontal frequency v",
+           ylabel="vertical frequency u")
+fig.colorbar(im, ax=axes[:2], fraction=0.025)
+im = axes[2].imshow(heat["cnn"] - heat["vit_p4"], cmap="RdBu_r", vmin=-0.5, vmax=0.5, extent=ext)
+axes[2].set(title="CNN error - ViT error", xlabel="horizontal frequency v")
+fig.colorbar(im, ax=axes[2], fraction=0.046)
+basis_show = [fourier_basis(32, 32, u, v) for u, v in [(0, 1), (0, 4), (4, 4), (0, 12), (12, 12)]]
+show_images([(b - b.min()) / (b.max() - b.min()) for b in basis_show],
+            [f"basis (u, v) = {uv}" for uv in [(0, 1), (0, 4), (4, 4), (0, 12), (12, 12)]],
+            ncols=5, scale=1.8, cmap="gray");
+
+%% md
+Each cell of a heat map is the error rate after adding one sinusoid of fixed energy. With
+$\epsilon = 4$ the perturbation is strong, and both models are fooled often. The pattern differs:
+
+* The **CNN** is robust only in a small region around the centre (the lowest frequencies, where the
+  error falls to about 0.2–0.4). Over almost all of the mid and high frequencies its error rate is
+  0.8–0.9, close to chance-level guessing.
+* The **ViT** has error rates of about 0.6–0.75 over most of the map, and it is *least* sensitive at
+  the highest frequencies (the edges and corners, about 0.3–0.5).
+* The difference map (right) is positive, i.e. the CNN is worse, almost everywhere except at the
+  lowest frequencies around the centre. The largest differences are at the highest frequencies.
+
+This is the third view of the same phenomenon, after the corruption and filtering experiments. The
+CNN is sensitive to perturbations at mid and high frequencies, Yin et al.'s finding for naturally
+trained CNNs. The ViT, with its $4\times4$ patch embedding, is comparatively insensitive to
+sinusoids that oscillate within a patch. One mechanism consistent with this, not tested here: a
+single linear projection per patch can average such fine oscillations away, while stacks of
+$3\times3$ filters are tuned to precisely that scale.
+
+**Shape versus texture.** A related line of work asks whether models classify by global shape or by
+local texture. Geirhos et al. (2019) showed that ImageNet-trained CNNs prefer texture when shape and
+texture conflict, and later studies found ViTs somewhat more shape-biased (Naseer et al., 2021;
+Tuli et al., 2021). Testing this requires cue-conflict stimuli at higher resolution than CIFAR-10, so
+we only note the connection: a patch-based model with global attention *can* integrate shape across
+the image from the first layer, while a CNN's early layers only see local texture; whether a model
+*does* is an empirical question, like every question in this tutorial.
+
+## Summary
+
+* The test set is used once, after all decisions, and here only for analysis: CNN 90.4%, ViT 78.2%.
+* The ViT's extra errors are concentrated in the animal classes (cat, deer). Both models share a core
+  of hard images: 6.3% wrong for both, three times what independence predicts. The ViT is right where
+  the CNN is wrong on only 3.3% of images, so an ensemble adds just 0.15 points.
+* The most confident errors include likely label errors and context-driven mistakes. Thirty images
+  per model suggest hypotheses, not conclusions.
+* Both models are over-confident (ECE 4.4% and 4.8%). Temperature scaling fitted on validation data
+  ($T = 1.73$ and $1.22$) brings ECE to about 1% without changing accuracy. Mixup overshoots and makes
+  the CNN under-confident.
+* The CNN is more accurate on clean images, but the ViT is more robust to noise, blur and JPEG and
+  less robust to contrast changes. Fourier filtering and sensitivity maps show the CNN relying on, and
+  being fragile at, mid and high spatial frequencies, while the ViT relies more on low-frequency
+  structure.
+
+## References
+
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §4.6 (generalization in classification) and §4.7 (environment and distribution shift). https://d2l.ai
+* C. M. Bishop, H. Bishop. *Deep Learning: Foundations and Concepts*, §5.4 (decision theory). Springer, 2024.
+* C. Guo, G. Pleiss, Y. Sun, K. Q. Weinberger. On calibration of modern neural networks. *ICML*, 2017.
+* M. P. Naeini, G. Cooper, M. Hauskrecht. Obtaining well calibrated probabilities using Bayesian binning. *AAAI*, 2015.
+* S. Thulasidasan et al. On mixup training: Improved calibration and predictive uncertainty for deep neural networks. *NeurIPS*, 2019.
+* D. Hendrycks, T. Dietterich. Benchmarking neural network robustness to common corruptions and perturbations. *ICLR*, 2019.
+* H. Wang, X. Wu, Z. Huang, E. P. Xing. High-frequency component helps explain the generalization of convolutional neural networks. *CVPR*, 2020.
+* D. Yin et al. A Fourier perspective on model robustness in computer vision. *NeurIPS*, 2019.
+* S. Bhojanapalli et al. Understanding robustness of Transformers for image classification. *ICCV*, 2021.
+* S. Paul, P.-Y. Chen. Vision Transformers are robust learners. *AAAI*, 2022.
+* R. Geirhos et al. ImageNet-trained CNNs are biased towards texture; increasing shape bias improves accuracy and robustness. *ICLR*, 2019.
+* M. Naseer et al. Intriguing properties of Vision Transformers. *NeurIPS*, 2021.
+* S. Tuli, I. Dasgupta, E. Grant, T. L. Griffiths. Are convolutional neural networks or Transformers more like human vision? *CogSci*, 2021.
+* C. G. Northcutt, A. Athalye, J. Mueller. Pervasive label errors in test sets destabilize machine learning benchmarks. *NeurIPS Datasets and Benchmarks*, 2021.

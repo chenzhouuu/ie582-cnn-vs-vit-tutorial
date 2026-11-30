@@ -1,0 +1,33 @@
+{
+  "name": "vit_p4_n5000",
+  "config": {
+    "model": "vit",
+    "model_kwargs": {
+      "patch_size": 4
+    },
+    "epochs": 30,
+    "batch_size": 128,
+    "lr": 0.001,
+    "weight_decay": 0.05,
+    "warmup_epochs": 2.0,
+    "augment": "crop-flip",
+    "mix": "none",
+    "mix_alpha": 1.0,
+    "label_smoothing": 0.0,
+    "subset": 5000,
+    "seed": 42,
+    "amp": false
+  },
+  "parameters": 1212490,
+  "environment": {
+    "python": "3.11.4",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.31",
+    "torch": "2.7.1+cu118",
+    "torchvision": "0.22.1+cu118",
+    "numpy": "2.4.6",
+    "cuda": "11.8",
+    "device": "cuda",
+    "gpu": "NVIDIA RTX A6000"
+  },
+  "split_fingerprint": "72023b56ea14"
+}

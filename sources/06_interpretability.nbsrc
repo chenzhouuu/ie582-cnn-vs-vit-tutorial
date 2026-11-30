@@ -1,0 +1,919 @@
+%% md
+# 6. Interpretability: What Do the Pictures Show?
+
+A trained classifier is a function with a million parameters. *Saliency maps* (also called
+attribution maps or heat maps) try to summarize, for one image, which pixels the prediction depended
+on. They are easy to compute and persuasive to look at, which is exactly why they need care: a map
+can look plausible without telling us anything about the model. This notebook computes the most
+common maps for both of our models, then runs the **sanity checks** of Adebayo et al. (2018) to see
+which maps actually depend on what the model learned. It ends with a different kind of
+interpretability, comparing whole *representations* layer by layer with CKA.
+
+**Outline.** 6.1 What a saliency map is supposed to show · 6.2 Images and predictions ·
+6.3 Gradient-based maps: vanilla, SmoothGrad, Integrated Gradients · 6.4 Occlusion ·
+6.5 Grad-CAM · 6.6 Attention maps and attention rollout · 6.7 All maps side by side ·
+6.8 Sanity checks by model randomization · 6.9 Comparing representations with CKA
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+models = load_baselines(quick=QUICK, retrain=RETRAIN)
+cnn, vit = models["cnn"], models["vit_p4"]
+
+%% md
+## 6.1 What a saliency map is supposed to show
+
+For an input $\mathbf{x}$ and a class $c$ with logit $f_c(\mathbf{x})$, an *attribution method*
+returns a map $\mathbf{A}(\mathbf{x}, c)$ of the same spatial size as the image, with large values
+where the evidence for class $c$ is supposed to be. Two properties are easy to confuse:
+
+* **Plausibility:** the map highlights the object, so it looks right to a human.
+* **Faithfulness:** the map reflects the computation the model actually performs. If we changed the
+  model, the map should change accordingly.
+
+A map can be plausible and unfaithful. Edge detectors highlight object outlines whether or not a
+network uses them, so a method that mostly reproduces image edges will look good on every model,
+trained or not. Faithfulness cannot be judged by looking; it needs experiments (§6.8).
+
+The methods we compare fall into three families:
+
+| family | idea | methods here | applies to |
+|---|---|---|---|
+| gradients | how much does the logit change for an infinitesimal pixel change? | vanilla gradient, SmoothGrad, Integrated Gradients | any differentiable model |
+| perturbation | how much does the prediction drop if a region is removed? | occlusion | any model |
+| architecture-specific | read internal quantities | Grad-CAM (CNN feature maps), attention maps and rollout (ViT) | one architecture |
+
+The first two families let us compare the CNN and the ViT with *the same* method; the third gives
+each model its "native" explanation.
+
+## 6.2 Images and predictions
+
+We use twelve fixed validation images: the first image of each class in the validation split, plus
+the next two images. All maps below are for the class each model *predicts* (not necessarily the
+true class), because a map explains a prediction.
+
+%% code
+#@save
+def fixed_examples(n: int = 12, split: str = "val") -> Tuple[torch.Tensor, torch.Tensor]:
+    """The first image of every class in the split, then the following images, up to n."""
+    ds = make_eval_loader(split).dataset
+    chosen, seen = [], set()
+    for i in range(len(ds)):
+        if ds[i][1] not in seen:
+            seen.add(ds[i][1])
+            chosen.append(i)
+        if len(seen) == 10:
+            break
+    extra = [i for i in range(len(ds)) if i not in chosen][: max(0, n - len(chosen))]
+    idx = (chosen + extra)[:n]
+    return torch.stack([ds[i][0] for i in idx]), torch.tensor([ds[i][1] for i in idx])
+
+
+def normalize01(m: torch.Tensor) -> np.ndarray:
+    """Rescale a map to [0, 1] (a constant map becomes all zeros)."""
+    m = m.detach().float().cpu()
+    m = m - m.min()
+    return (m / m.max()).numpy() if m.max() > 0 else m.numpy()
+
+
+def show_maps(images: torch.Tensor, rows: Dict[str, Sequence[np.ndarray]],
+              titles: Optional[Sequence[str]] = None, scale: float = 1.45,
+              alpha: float = 0.55) -> plt.Figure:
+    """First row: the images; then one row of heat-map overlays per entry of ``rows``."""
+    n, r = len(images), 1 + len(rows)
+    fig, axes = plt.subplots(r, n, figsize=(scale * n, scale * r * 1.05), squeeze=False)
+    for j, img in enumerate(images):
+        rgb = img.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy()
+        axes[0, j].imshow(rgb)
+        if titles is not None:
+            axes[0, j].set_title(titles[j], fontsize=7)
+        for i, (label, maps) in enumerate(rows.items(), start=1):
+            axes[i, j].imshow(rgb)
+            axes[i, j].imshow(maps[j], cmap="jet", alpha=alpha, vmin=0, vmax=1)
+            if j == 0:
+                axes[i, j].set_ylabel(label, fontsize=8)
+    for ax in axes.flat:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.tight_layout()
+    return fig
+
+%% code
+images, labels = fixed_examples(12)
+images = images.to(device)
+with torch.no_grad():
+    preds = {name: m(images).argmax(-1).cpu() for name, m in models.items()}
+titles = [f"{CIFAR10_CLASSES[y][:5]}\nC:{CIFAR10_CLASSES[preds['cnn'][i]][:5]} "
+          f"V:{CIFAR10_CLASSES[preds['vit_p4'][i]][:5]}" for i, y in enumerate(labels)]
+show_images(images.cpu(), titles, ncols=12, scale=1.3);
+
+%% md
+Each title shows the true class, then the CNN's (C) and the ViT's (V) prediction.
+
+## 6.3 Gradient-based maps
+
+**Vanilla gradient** (Simonyan et al., 2014). The first-order Taylor expansion
+$f_c(\mathbf{x} + \boldsymbol\delta) \approx f_c(\mathbf{x}) + \nabla_\mathbf{x} f_c(\mathbf{x})^\top \boldsymbol\delta$
+says that the gradient tells how sensitive the logit is to each input value. The map is
+$A_{ij} = \max_{\text{channel } k} \big|\partial f_c / \partial x_{k,i,j}\big|$. Gradients of deep
+networks are notoriously noisy: the logit is a piecewise-linear (ReLU) or highly curved function of
+the input, and the gradient at one exact point can fluctuate from pixel to pixel.
+
+**SmoothGrad** (Smilkov et al., 2017) averages gradients over noisy copies of the input,
+$\frac{1}{n}\sum_{s=1}^n \nabla f_c(\mathbf{x} + \boldsymbol\epsilon_s)$ with
+$\boldsymbol\epsilon_s \sim \mathcal{N}(0, \sigma^2\mathbf{I})$, which smooths away much of that
+fluctuation.
+
+**Integrated Gradients** (Sundararajan et al., 2017) integrates the gradient along the straight path
+from a *baseline* $\mathbf{x}'$ (here a black image) to $\mathbf{x}$:
+
+$$
+\operatorname{IG}_k(\mathbf{x}) = (x_k - x'_k)\int_0^1
+\frac{\partial f_c\big(\mathbf{x}' + \alpha(\mathbf{x} - \mathbf{x}')\big)}{\partial x_k}\, d\alpha .
+$$
+
+By the fundamental theorem of calculus for path integrals, the attributions satisfy
+**completeness**: $\sum_k \operatorname{IG}_k(\mathbf{x}) = f_c(\mathbf{x}) - f_c(\mathbf{x}')$.
+Every unit of logit difference is assigned to some input value. We approximate the integral with a
+Riemann sum over 32 points and check completeness numerically. All three methods treat the model as a
+black box with gradients, so they apply to the CNN and the ViT alike.
+
+%% code
+#@save
+def input_gradients(model: nn.Module, x: torch.Tensor, target: int) -> torch.Tensor:
+    """Gradients of logit[target] w.r.t. a batch of inputs x [b,3,H,W] (eval mode)."""
+    model.eval()
+    x = x.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        logits = model(x)
+        (grad,) = torch.autograd.grad(logits[:, target].sum(), x)
+    return grad
+
+
+def gradient_map(model: nn.Module, image: torch.Tensor, target: int) -> np.ndarray:
+    """Vanilla gradient saliency of one image [1,3,H,W]: max over channels of |gradient|."""
+    return normalize01(input_gradients(model, image, target)[0].abs().amax(0))
+
+
+def smoothgrad_map(model: nn.Module, image: torch.Tensor, target: int,
+                   n: int = 32, sigma: float = 0.15, seed: int = 0) -> np.ndarray:
+    """SmoothGrad: mean gradient over n noisy copies (noise std sigma, pixels in [0,1])."""
+    gen = torch.Generator(device=image.device).manual_seed(seed)
+    noise = torch.randn((n,) + tuple(image.shape[1:]), generator=gen, device=image.device) * sigma
+    grad = input_gradients(model, image + noise, target).mean(0)
+    return normalize01(grad.abs().amax(0))
+
+
+def integrated_gradients(model: nn.Module, image: torch.Tensor, target: int,
+                         steps: int = 32, baseline: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Integrated Gradients [3,H,W] with a midpoint Riemann sum (default baseline: black image)."""
+    baseline = torch.zeros_like(image) if baseline is None else baseline
+    alphas = (torch.arange(steps, device=image.device, dtype=image.dtype) + 0.5) / steps
+    path = baseline + alphas.view(-1, 1, 1, 1) * (image - baseline)        # [steps,3,H,W]
+    grads = input_gradients(model, path, target).mean(0)
+    return ((image - baseline)[0] * grads).detach()
+
+
+def ig_map(model: nn.Module, image: torch.Tensor, target: int) -> np.ndarray:
+    return normalize01(integrated_gradients(model, image, target).abs().sum(0))
+
+%% code
+x0, c0 = images[:1], int(preds["cnn"][0])
+for name, m in models.items():
+    attr = integrated_gradients(m, x0, int(preds[name][0]), steps=64)
+    with torch.no_grad():
+        diff = m(x0)[0, int(preds[name][0])] - m(torch.zeros_like(x0))[0, int(preds[name][0])]
+    print(f"{name}: sum of IG attributions {attr.sum().item():8.4f} | "
+          f"f(x) - f(black) {diff.item():8.4f}")
+
+%% md
+The sum of the attributions matches the logit difference closely; the small remainder is the error of
+the 64-point Riemann sum. Now the maps for both models.
+
+%% code
+grad_rows = {}
+for name, m in models.items():
+    p = preds[name]
+    short = "CNN" if name == "cnn" else "ViT"
+    grad_rows[f"{short} gradient"] = [gradient_map(m, images[i:i + 1], int(p[i])) for i in range(12)]
+    grad_rows[f"{short} SmoothGrad"] = [smoothgrad_map(m, images[i:i + 1], int(p[i])) for i in range(12)]
+    grad_rows[f"{short} IG"] = [ig_map(m, images[i:i + 1], int(p[i])) for i in range(12)]
+show_maps(images, grad_rows, titles);
+
+%% md
+Compare the rows for the same method across the two models. All gradient maps are noisy at the
+pixel level. With $\sigma = 0.15$ SmoothGrad removes only part of the speckle on these tiny images;
+for the CNN in particular the SmoothGrad row looks hardly cleaner than the vanilla row. The ViT's maps
+have a structure the CNN's lack: bright $4\times4$ squares aligned with the patch grid (clearly
+visible for the bird, the deer, the airplane and the red truck). This is the patch embedding showing
+through: all 48 values of a patch enter the model through one linear map, so a patch tends to be
+sensitive or insensitive as a whole. Integrated Gradients is the method whose maps most often trace
+the object (the CNN's dog and ship, the ViT's airplane), but on several images (the truck, the horse)
+none of the gradient maps singles out the object.
+
+## 6.4 Occlusion
+
+Occlusion sensitivity (Zeiler & Fergus, 2014) asks the most direct question: *if this region were
+missing, how much would the predicted probability drop?* We slide an $8\times8$ grey square (the
+dataset mean colour) over the image with stride 4, record the drop
+$p_c(\mathbf{x}) - p_c(\mathbf{x}_{\text{occluded}})$ for each position, and average the drops over
+all squares that cover each pixel. The method needs only forward passes, so it is the same experiment
+for any model. Its limits: the result depends on the size and colour of the square, a grey square is
+itself an unusual input (the model may react to the square, not to the missing content), and it
+misses evidence that is spread out redundantly (occluding one of two cues changes little).
+
+%% code
+#@save
+@torch.no_grad()
+def occlusion_map(model: nn.Module, image: torch.Tensor, target: int, size: int = 8,
+                  stride: int = 4, fill: Optional[Sequence[float]] = None) -> np.ndarray:
+    """Mean drop in p(target) when an occluding square covers each pixel (clipped at 0)."""
+    model.eval()
+    h, w = image.shape[-2:]
+    fill_t = torch.tensor(fill or CIFAR10_MEAN, device=image.device).view(1, 3, 1, 1)
+    boxes = [(i, j) for i in range(0, h - size + 1, stride) for j in range(0, w - size + 1, stride)]
+    batch = image.repeat(len(boxes), 1, 1, 1)
+    for b, (i, j) in enumerate(boxes):
+        batch[b, :, i:i + size, j:j + size] = fill_t[0]
+    p0 = model(image).softmax(-1)[0, target]
+    p = model(batch).softmax(-1)[:, target]
+    heat, count = torch.zeros(h, w), torch.zeros(h, w)
+    for (i, j), pb in zip(boxes, (p0 - p).cpu()):
+        heat[i:i + size, j:j + size] += pb
+        count[i:i + size, j:j + size] += 1
+    return normalize01((heat / count).clamp(min=0))
+
+%% code
+occ_rows = {("CNN" if n == "cnn" else "ViT") + " occlusion":
+            [occlusion_map(m, images[i:i + 1], int(preds[n][i])) for i in range(12)]
+            for n, m in models.items()}
+show_maps(images, occ_rows, titles);
+
+%% md
+Occlusion maps are coarse (their resolution is set by the square and the stride) but they have a clear
+meaning, which makes them a useful reference for the other methods. The CNN's occlusion maps are
+mostly compact and sit on a part of the object: the bird's body, the frog, the dog's face, the deer.
+The ViT's maps are more spread out and more often away from the object: for the bird the largest
+drops come from the ground around it, for the horse from scattered patches. On several images the two
+models are sensitive to clearly different regions; their occlusion maps agree with a mean Spearman
+correlation of only 0.12 over the twelve images (§6.7). Since occlusion measures the effect on each
+model's own output, this is a difference between the models, not between explanation methods.
+
+## 6.5 Grad-CAM
+
+Grad-CAM (Selvaraju et al., 2017) is designed for CNNs. It uses the last convolutional feature maps
+$A^k \in \mathbb{R}^{u\times v}$ ($k = 1,\dots,K$ channels), which keep a coarse spatial layout and
+already encode high-level features. Each channel gets an importance weight, the spatially averaged
+gradient of the class logit,
+
+$$
+\alpha_k^c = \frac{1}{uv}\sum_{i,j} \frac{\partial f_c}{\partial A^k_{ij}}, \qquad
+L^c_{\text{Grad-CAM}} = \operatorname{ReLU}\Big(\sum_k \alpha^c_k A^k\Big),
+$$
+
+and the map is upsampled to the image size. The ReLU keeps only regions with positive evidence for
+class $c$.
+
+**Where the weights come from.** For our SmallCNN the logit is linear in the global-average-pooled
+features: $f_c = \sum_k w_{ck}\,\frac{1}{uv}\sum_{ij} A^k_{ij} + b_c$. Then
+$\partial f_c/\partial A^k_{ij} = w_{ck}/(uv)$ for every position, so
+$\alpha^c_k = w_{ck}/(uv)$, and Grad-CAM reduces to the older *Class Activation Map*
+$\sum_k w_{ck} A^k$ (Zhou et al., 2016), up to a constant. For architectures with more layers after
+the chosen feature maps, the gradient generalizes this weighting.
+
+**Resolution.** The map can only be as fine as the feature maps: $8\times8$ for block 3 of our CNN,
+$16\times16$ for block 2. Earlier layers give sharper but less class-specific maps.
+
+%% code
+#@save
+def grad_cam(model: nn.Module, image: torch.Tensor, target: Optional[int] = None,
+             layer: Optional[nn.Module] = None) -> Tuple[np.ndarray, int]:
+    """Grad-CAM map [H,W] in [0,1] and the explained class, for one image [1,3,H,W].
+
+    ``layer`` defaults to ``model.gradcam_layer()``. A layer with output [1,C,h,w] is a CNN
+    feature map; an output [1,n,d] is treated as ViT tokens (prefix tokens are dropped and
+    the patch tokens are arranged on the patch grid).
+    """
+    model.eval()
+    layer = layer if layer is not None else model.gradcam_layer()
+    store: Dict[str, torch.Tensor] = {}
+
+    def hook(_module, _inp, out):
+        store["act"] = out
+        out.register_hook(lambda g: store.__setitem__("grad", g))
+
+    handle = layer.register_forward_hook(hook)
+    try:
+        with torch.enable_grad():
+            logits = model(image)
+            k = int(logits.argmax(-1)) if target is None else int(target)
+            model.zero_grad(set_to_none=True)
+            logits[0, k].backward()
+    finally:
+        handle.remove()
+        model.zero_grad(set_to_none=True)
+    act, grad = store["act"].detach(), store["grad"].detach()
+    if act.dim() == 4:                                        # CNN feature maps [1, C, h, w]
+        weights = grad.mean(dim=(2, 3), keepdim=True)
+        cam = (weights * act).sum(dim=1, keepdim=True).relu()
+    else:                                                     # ViT tokens [1, n, d]
+        start = act.size(1) - model.num_patches
+        a, g = act[:, start:], grad[:, start:]
+        cam = (g.mean(dim=1, keepdim=True) * a).sum(-1).relu()
+        cam = cam.reshape(1, 1, model.grid, model.grid)
+    cam = F.interpolate(cam, size=image.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+    return normalize01(cam), k
+
+%% code
+cam_rows = {
+    "CNN Grad-CAM block3 (8x8)": [grad_cam(cnn, images[i:i + 1], int(preds["cnn"][i]))[0] for i in range(12)],
+    "CNN Grad-CAM block2 (16x16)": [grad_cam(cnn, images[i:i + 1], int(preds["cnn"][i]),
+                                             layer=cnn.features.block2)[0] for i in range(12)],
+    "ViT Grad-CAM blocks.2": [grad_cam(vit, images[i:i + 1], int(preds["vit_p4"][i]),
+                                       layer=vit.blocks[-2])[0] for i in range(12)],
+}
+show_maps(images, cam_rows, titles);
+
+%% md
+The CAM identity derived above can be checked: with block 3 as the layer, Grad-CAM must equal the
+ReLU of the head-weighted sum of the block-3 feature maps.
+
+%% code
+with torch.no_grad():
+    feats = cnn.forward_features(images[:1])                         # [1, 256, 8, 8]
+    k = int(preds["cnn"][0])
+    cam_manual = torch.einsum("c,chw->hw", cnn.head.weight[k], feats[0]).relu()
+    cam_manual = F.interpolate(cam_manual[None, None], size=(32, 32), mode="bilinear",
+                               align_corners=False)[0, 0]
+print("max |Grad-CAM - CAM|:", f"{np.abs(grad_cam(cnn, images[:1], k)[0] - normalize01(cam_manual)).max():.1e}")
+
+%% md
+**Grad-CAM on a ViT is not native.** In our ViT the classifier reads only the class token after the
+last block. The patch-token outputs of the last block never reach the logits, so their gradient is
+exactly zero and a Grad-CAM on that layer would be blank. We therefore apply it to the output of the
+second-to-last block (the input of the last one), treating the 64 patch tokens like an $8\times8$
+feature map. The weights are then not the simple CAM weights above, because a whole attention block
+sits between this layer and the logits. Treat this row as an experiment, not a standard method.
+
+%% code
+store = {}
+h = vit.blocks[-1].register_forward_hook(lambda m, i, o: store.__setitem__("out", o))
+with torch.enable_grad():
+    out_logits = vit(images[:1])
+    h.remove()
+    (g,) = torch.autograd.grad(out_logits[0, int(preds["vit_p4"][0])], store["out"])
+print("gradient norm w.r.t. the last block's class token:", f"{g[0, 0].norm():.3e}",
+      "| w.r.t. its 64 patch tokens:", f"{g[0, 1:].norm():.3e}")
+
+%% md
+## 6.6 Attention maps and attention rollout
+
+A ViT computes attention weights in every block, and it is tempting to read them as an explanation:
+the row of the class token, $\mathbf{a}_\text{cls} = \operatorname{softmax}(\mathbf{q}_\text{cls}\mathbf{K}^\top/\sqrt{d})$,
+says how strongly the class token mixes in each patch. We first look at these raw maps for one image,
+for every head in every block.
+
+%% code
+#@save
+@torch.no_grad()
+def cls_attention(model: nn.Module, image: torch.Tensor) -> torch.Tensor:
+    """Attention of the class token to every patch, per block and head: [blocks, heads, g, g]."""
+    model.eval()
+    model(image, save_attention=True)
+    maps = [blk.attn.last_attn[0, :, 0, model.num_prefix:] for blk in model.blocks]
+    return torch.stack(maps).reshape(len(model.blocks), -1, model.grid, model.grid).cpu()
+
+%% code
+idx = 0
+att = cls_attention(vit, images[idx:idx + 1])
+nb, nh = att.shape[:2]
+fig, axes = plt.subplots(nb, nh + 1, figsize=(1.8 * (nh + 1), 1.8 * nb))
+for b in range(nb):
+    axes[b, 0].imshow(images[idx].cpu().permute(1, 2, 0))
+    axes[b, 0].set_ylabel(f"block {b}", fontsize=8)
+    for hd in range(nh):
+        axes[b, hd + 1].imshow(att[b, hd], cmap="viridis")
+        if b == 0:
+            axes[b, hd + 1].set_title(f"head {hd}", fontsize=8)
+for ax in axes.flat:
+    ax.set_xticks([])
+    ax.set_yticks([])
+fig.suptitle("Class-token attention to the 8x8 patches", fontsize=9)
+fig.tight_layout()
+
+%% md
+Heads differ, and the maps change from block to block. In block 0, heads 0 and 2 put almost all of the
+class token's attention on a single patch, while head 1 spreads it over the lower half of the image.
+In block 2, head 0 attends to a compact region on the bird's body; in block 3 all three heads attend
+mainly to the lower part of the bird (legs and ground). Raw attention of one block is still a poor
+explanation on its own: in block $l$ the class token attends to *tokens*, which after $l-1$ blocks are
+already mixtures of many patches, so "attends to position 17" no longer means "looks at patch 17".
+
+**Attention rollout** (Abnar & Zuidema, 2020) tracks how information flows through all blocks. It
+models each block as mixing tokens with its head-averaged attention matrix $\bar{\mathbf{A}}^{(l)}$,
+adds the identity for the residual connection, and renormalizes the rows:
+
+$$
+\tilde{\mathbf{A}}^{(l)} = \operatorname{rownorm}\big(\bar{\mathbf{A}}^{(l)} + \mathbf{I}\big), \qquad
+\mathbf{R} = \tilde{\mathbf{A}}^{(L)}\tilde{\mathbf{A}}^{(L-1)}\cdots\tilde{\mathbf{A}}^{(1)} .
+$$
+
+The class-token row of $\mathbf{R}$, restricted to the patch tokens and reshaped to the grid, is the
+rollout map. An optional `discard_ratio` zeroes the smallest attention weights in each block before
+the product (a common heuristic that sharpens the map).
+
+**What rollout ignores.** It uses *only* the attention probabilities. It ignores the values
+$\mathbf{V}$ (how much a token actually contributes depends on its value vector, not just its
+weight), the MLPs, the LayerNorms, the relative size of the residual and attention branches (the
+"+I" is an assumption that both are equally important), and the classifier head. Consequently it is
+**not class-specific**: the map is the same whichever class we ask about. Gradient-weighted variants
+(e.g. Chefer et al., 2021) address some of these points.
+
+%% code
+#@save
+@torch.no_grad()
+def attention_rollout(model: nn.Module, image: torch.Tensor,
+                      discard_ratio: float = 0.0) -> Tuple[np.ndarray, int]:
+    """Attention rollout map [H,W] in [0,1] and the predicted class, for one image [1,3,H,W]."""
+    model.eval()
+    logits = model(image, save_attention=True)
+    joint = None
+    for blk in model.blocks:
+        a = blk.attn.last_attn[0].mean(dim=0)                   # [n, n], heads averaged
+        if discard_ratio > 0:
+            flat = a.flatten().clone()
+            k = int(flat.numel() * discard_ratio)
+            low = flat.topk(k, largest=False).indices
+            flat[low[low != 0]] = 0                              # keep cls -> cls
+            a = flat.view_as(a)
+        a = a + torch.eye(a.size(-1), device=a.device)
+        a = a / a.sum(dim=-1, keepdim=True)
+        joint = a if joint is None else a @ joint
+    start = model.num_prefix
+    scores = joint[0, start:] if start == 1 else joint.mean(dim=0)  # class-token row (or mean)
+    grid = scores.reshape(1, 1, model.grid, model.grid)
+    heat = F.interpolate(grid, size=image.shape[-2:], mode="bilinear", align_corners=False)[0, 0]
+    return normalize01(heat), int(logits.argmax(-1))
+
+%% code
+roll_rows = {
+    "ViT rollout": [attention_rollout(vit, images[i:i + 1])[0] for i in range(12)],
+    "ViT rollout (discard 0.9)": [attention_rollout(vit, images[i:i + 1], 0.9)[0] for i in range(12)],
+    "ViT last-block CLS attn": [normalize01(F.interpolate(
+        cls_attention(vit, images[i:i + 1])[-1].mean(0)[None, None], size=(32, 32),
+        mode="bilinear", align_corners=False)[0, 0]) for i in range(12)],
+}
+show_maps(images, roll_rows, titles);
+
+%% md
+## 6.7 All maps side by side
+
+The same twelve images with one representative map per method, CNN first, then ViT.
+
+%% code
+side = {
+    "CNN Grad-CAM": cam_rows["CNN Grad-CAM block3 (8x8)"],
+    "CNN SmoothGrad": grad_rows["CNN SmoothGrad"],
+    "CNN occlusion": occ_rows["CNN occlusion"],
+    "ViT rollout": roll_rows["ViT rollout"],
+    "ViT SmoothGrad": grad_rows["ViT SmoothGrad"],
+    "ViT occlusion": occ_rows["ViT occlusion"],
+}
+show_maps(images, side, titles);
+
+%% md
+How similar are the methods to each other? We need numbers for this, and the same numbers are the
+basis of the sanity checks below. Three measures of similarity between two maps $\mathbf{a}$ and
+$\mathbf{b}$:
+
+* **Spearman rank correlation**: the Pearson correlation of the pixel *ranks*. It ignores the scale
+  of the maps and asks only whether they order the pixels the same way. Range $[-1, 1]$.
+* **SSIM** (structural similarity; Wang et al., 2004): compares local means, variances and
+  covariance in a sliding Gaussian window,
+  $\operatorname{SSIM} = \frac{(2\mu_a\mu_b + C_1)(2\sigma_{ab} + C_2)}{(\mu_a^2 + \mu_b^2 + C_1)(\sigma_a^2 + \sigma_b^2 + C_2)}$,
+  averaged over positions. It is sensitive to local structure, as a human viewer is.
+* **Top-$k$ overlap**: the intersection over union of the 20% highest-scoring pixels of each map,
+  asking whether both maps point at the same region.
+
+%% code
+#@save
+def _as_tensor(m) -> torch.Tensor:
+    return torch.as_tensor(np.asarray(m), dtype=torch.float64).flatten()
+
+
+def spearman(a, b) -> float:
+    """Spearman rank correlation of two maps (0 if either map is constant)."""
+    ra = _as_tensor(a).argsort().argsort().double()
+    rb = _as_tensor(b).argsort().argsort().double()
+    if _as_tensor(a).std() == 0 or _as_tensor(b).std() == 0:
+        return 0.0
+    ra, rb = ra - ra.mean(), rb - rb.mean()
+    return float((ra * rb).sum() / torch.sqrt((ra ** 2).sum() * (rb ** 2).sum()))
+
+
+def ssim(a, b, window: int = 7, sigma: float = 1.5, c1: float = 0.01 ** 2,
+         c2: float = 0.03 ** 2) -> float:
+    """Single-scale SSIM of two maps in [0,1] with a Gaussian window (valid positions only)."""
+    a = torch.as_tensor(np.asarray(a), dtype=torch.float64)[None, None]
+    b = torch.as_tensor(np.asarray(b), dtype=torch.float64)[None, None]
+    coords = torch.arange(window, dtype=torch.float64) - (window - 1) / 2
+    g = torch.exp(-coords ** 2 / (2 * sigma ** 2))
+    kernel = (g[:, None] * g[None, :] / g.sum() ** 2)[None, None]
+    mu_a, mu_b = F.conv2d(a, kernel), F.conv2d(b, kernel)
+    var_a = F.conv2d(a * a, kernel) - mu_a ** 2
+    var_b = F.conv2d(b * b, kernel) - mu_b ** 2
+    cov = F.conv2d(a * b, kernel) - mu_a * mu_b
+    s = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a ** 2 + mu_b ** 2 + c1) * (var_a + var_b + c2))
+    return float(s.mean())
+
+
+def topk_iou(a, b, frac: float = 0.2) -> float:
+    """Intersection over union of the top-`frac` pixels of two maps."""
+    a, b = _as_tensor(a), _as_tensor(b)
+    k = max(1, int(frac * a.numel()))
+    ma = torch.zeros_like(a, dtype=torch.bool)
+    mb = torch.zeros_like(b, dtype=torch.bool)
+    ma[a.topk(k).indices] = True
+    mb[b.topk(k).indices] = True
+    return float((ma & mb).sum() / (ma | mb).sum())
+
+
+def map_similarity(maps_a: Sequence, maps_b: Sequence) -> Dict[str, float]:
+    """Mean Spearman, SSIM and top-20% IoU over pairs of maps."""
+    return {"spearman": float(np.mean([spearman(x, y) for x, y in zip(maps_a, maps_b)])),
+            "ssim": float(np.mean([ssim(x, y) for x, y in zip(maps_a, maps_b)])),
+            "top20_iou": float(np.mean([topk_iou(x, y) for x, y in zip(maps_a, maps_b)]))}
+
+%% code
+import pandas as pd
+
+names = list(side)
+mat = np.array([[map_similarity(side[r], side[c])["spearman"] for c in names] for r in names])
+fig, ax = plt.subplots(figsize=(5.5, 4.5))
+im = ax.imshow(mat, vmin=-1, vmax=1, cmap="RdBu_r")
+ax.set_xticks(range(len(names)), names, rotation=45, ha="right", fontsize=8)
+ax.set_yticks(range(len(names)), names, fontsize=8)
+for i in range(len(names)):
+    for j in range(len(names)):
+        ax.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=7)
+fig.colorbar(im, ax=ax, label="mean Spearman correlation")
+ax.set_title("Agreement between methods (12 images)", fontsize=9)
+fig.tight_layout()
+
+%% md
+The agreement is low almost everywhere. The highest value off the diagonal is between the CNN's
+Grad-CAM and the CNN's occlusion map (0.55): Grad-CAM points where removing content actually lowers
+the CNN's confidence. For the ViT, rollout and SmoothGrad agree weakly (0.32), and the ViT's occlusion
+map agrees with none of the other maps (at most 0.12, and $-0.12$ with rollout). So the two "native"
+ViT maps do not mark the regions whose removal changes the ViT's prediction. Across models, the
+CNN's Grad-CAM and the ViT's rollout agree about as much (0.29) as methods within one model. Agreement
+is not the same as being right, though: two maps can agree because both follow the image's content or
+because both favour the image centre. The next section asks the more basic question of whether a map
+depends on the trained model at all.
+
+## 6.8 Sanity checks by model randomization
+
+Adebayo et al. (2018) proposed a simple test. If a saliency map explains what a model has learned,
+then destroying what the model has learned must change the map. The **model-parameter randomization
+test** re-initializes some of the trained weights (here with the model's own initialization scheme)
+and recomputes the maps for the same images and the same class. A method whose maps barely change is
+insensitive to the parameters it claims to explain; at best it is an edge detector.
+
+We run two versions:
+
+* **(a) Final feature block.** Randomize only the last feature-extraction block of each model:
+  `features.block3` of the CNN and `blocks.3` of the ViT (the classifier head is left trained).
+* **(b) Cascading randomization.** Starting from the top, randomize one more part at a time
+  (head, then the last block, then the one before, ...) until the whole network is random.
+
+For each version we also report the validation accuracy of the randomized model, to see how much of
+the model's function was actually destroyed.
+
+**The two "final blocks" are not destroyed equally.** The CNN has no residual connections, so a
+re-initialized block 3 (random convolutions, BatchNorm with reset statistics) replaces the trained
+features with unrelated ones. A ViT block is a residual update, $\mathbf{x} + f(\mathbf{x})$, and
+re-initializing it with the ViT initialization (weights with standard deviation 0.02) makes
+$f(\mathbf{x})$ small, so the randomized block is close to the identity: it removes what the block
+learned but passes the previous block's representation through almost unchanged. A ViT with a
+randomized last block can therefore keep much of its accuracy (below: 0.690 instead of 0.799). Keep this in mind when comparing how
+much the maps of the two models change.
+
+%% code
+#@save
+@torch.no_grad()
+def randomize_module(model: nn.Module, module_name: str, seed: int = 0) -> nn.Module:
+    """A deep copy of `model` with submodule `module_name` re-initialized (in place in the copy).
+
+    Layers are reset with their default PyTorch initialization; in a SmallViT, linear layers
+    use the ViT initialization (truncated normal, std 0.02, zero bias) as in training.
+    BatchNorm layers also reset their running statistics.
+    """
+    new = copy.deepcopy(model)
+    target = new.get_submodule(module_name)
+    devices = list(range(torch.cuda.device_count()))
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        for m in target.modules():
+            if hasattr(m, "reset_parameters"):
+                m.reset_parameters()
+            if isinstance(new, SmallViT) and isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                nn.init.zeros_(m.bias)
+    return new.eval()
+
+%% code
+eval_small = make_eval_loader("val", max_samples=1000)
+cnn_block, vit_block = cnn.final_feature_block()[0], vit.final_feature_block()[0]
+print("randomized blocks:", cnn_block, "|", vit_block)
+cnn_rand = randomize_module(cnn, cnn_block)
+vit_rand = randomize_module(vit, vit_block)
+vit_rand_mlp = randomize_module(vit, f"{vit_block}.mlp")
+for label, m in [("CNN trained", cnn), (f"CNN, {cnn_block} random", cnn_rand),
+                 ("ViT trained", vit), (f"ViT, {vit_block} random", vit_rand),
+                 (f"ViT, {vit_block}.mlp random", vit_rand_mlp)]:
+    print(f"{label:28s} validation accuracy (1,000 images): {evaluate(m, eval_small)['accuracy']:.3f}")
+
+%% code
+before_after = {
+    "CNN Grad-CAM (trained)": cam_rows["CNN Grad-CAM block3 (8x8)"],
+    "CNN Grad-CAM (block3 random)": [grad_cam(cnn_rand, images[i:i + 1], int(preds["cnn"][i]))[0]
+                                     for i in range(12)],
+    "ViT rollout (trained)": roll_rows["ViT rollout"],
+    "ViT rollout (blocks.3 random)": [attention_rollout(vit_rand, images[i:i + 1])[0] for i in range(12)],
+    "ViT rollout (blocks.3.mlp random)": [attention_rollout(vit_rand_mlp, images[i:i + 1])[0]
+                                          for i in range(12)],
+}
+show_maps(images, before_after, titles);
+
+%% code
+checks = {
+    "CNN Grad-CAM, block3 random": ("CNN Grad-CAM (trained)", "CNN Grad-CAM (block3 random)"),
+    "ViT rollout, blocks.3 random": ("ViT rollout (trained)", "ViT rollout (blocks.3 random)"),
+    "ViT rollout, blocks.3.mlp random": ("ViT rollout (trained)", "ViT rollout (blocks.3.mlp random)"),
+}
+pd.DataFrame({k: map_similarity(before_after[a], before_after[b]) for k, (a, b) in checks.items()}).T.round(3)
+
+%% md
+Read the table with the accuracy numbers above in mind. Randomizing the CNN's block 3 drops its
+accuracy from 0.903 to 0.097 (chance), and Grad-CAM changes completely: Spearman $-0.06$, SSIM 0.08,
+top-20% overlap 0.18 (two unrelated top-20% masks overlap by about 0.11 on average). The randomized
+maps are nearly blank with a few isolated hot spots. Randomizing the ViT's last block lowers its
+accuracy only from 0.799 to 0.690, as anticipated above, and rollout stays largely the same:
+Spearman 0.74, SSIM 0.82, overlap 0.55. Randomizing only that block's MLP leaves the accuracy at 0.805
+and rollout identical (all three measures exactly 1). Two observations hold by construction and do
+not depend on the training run:
+
+* **Randomizing the MLP of the last ViT block leaves rollout exactly unchanged** (similarity 1).
+  Rollout reads only attention probabilities, and the last MLP comes after the last attention, so it
+  has no path into the map, even though it changes the model's predictions.
+* **Grad-CAM on block 3 of the CNN uses the very layer that is randomized**, both its activations and
+  its gradients, so it has every opportunity to change.
+
+When block 3 of the ViT is randomized as a whole, rollout does change, but only through that block's
+attention matrix: one of four factors in the product.
+
+**Cascading randomization.** We now randomize from the top down and track the mean Spearman
+correlation with the trained model's maps. For the CNN we follow Grad-CAM and the gradient map; for
+the ViT, rollout and the gradient map. The class explained is always the class the *trained* model
+predicted.
+
+%% code
+CASCADE = {
+    "cnn": ["head", "features.block3", "features.block2", "features.block1"],
+    "vit_p4": ["head"] + [f"blocks.{i}" for i in reversed(range(len(vit.blocks)))] + ["patch_embed"],
+}
+
+
+def cascade_maps(name: str) -> Dict[str, list]:
+    """Spearman similarity to the trained maps after each cumulative randomization step."""
+    trained = models[name]
+    steps = ["none"] + CASCADE[name]
+    out = {"step": steps, "accuracy": [], "gradient": []}
+    first = "Grad-CAM" if name == "cnn" else "rollout"
+    out[first] = []
+    m = trained
+    ref_grad = grad_rows[("CNN" if name == "cnn" else "ViT") + " gradient"]
+    ref_first = cam_rows["CNN Grad-CAM block3 (8x8)"] if name == "cnn" else roll_rows["ViT rollout"]
+    for s, step in enumerate(steps):
+        if step != "none":
+            m = randomize_module(m, step, seed=s)
+        out["accuracy"].append(evaluate(m, eval_small)["accuracy"])
+        tgt = [int(preds[name][i]) for i in range(12)]
+        g = [gradient_map(m, images[i:i + 1], tgt[i]) for i in range(12)]
+        f = ([grad_cam(m, images[i:i + 1], tgt[i])[0] for i in range(12)] if name == "cnn"
+             else [attention_rollout(m, images[i:i + 1])[0] for i in range(12)])
+        out["gradient"].append(map_similarity(ref_grad, g)["spearman"])
+        out[first].append(map_similarity(ref_first, f)["spearman"])
+    return out
+
+
+cascades = {name: cascade_maps(name) for name in models}
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.6))
+for ax, (name, res) in zip(axes, cascades.items()):
+    x = range(len(res["step"]))
+    for key in [k for k in res if k not in ("step", "accuracy")]:
+        ax.plot(x, res[key], "o-", label=f"{key} (Spearman to trained)")
+    ax.plot(x, res["accuracy"], "k--", label="validation accuracy")
+    ax.set_xticks(list(x), ["trained"] + [f"+{s}" for s in res["step"][1:]], rotation=30, fontsize=8)
+    ax.set_ylim(-0.2, 1.05)
+    ax.set_title("CNN" if name == "cnn" else "ViT (p=4)")
+    ax.legend(fontsize=7)
+fig.tight_layout()
+
+%% md
+The dashed line shows the accuracy of the partly randomized model. Randomizing the head alone sends
+both models to chance (about 0.09–0.1), and the accuracy stays there for every further step. A
+faithful method's curve should drop at that first step, where the model's function is lost. What the
+plot shows:
+
+* **Rollout ignores the head completely.** After the head is randomized the ViT is at chance, but its
+  rollout maps are unchanged (Spearman 1.0). Rollout then decreases step by step as attention blocks
+  are randomized (about 0.74, 0.60, 0.45 after blocks 3, 2, 1) and reaches zero only once block 0 and
+  the patch embedding are random as well.
+* **Grad-CAM reacts at once.** Randomizing the CNN's head changes which feature maps count for the
+  class, and the Grad-CAM similarity falls to about $-0.1$ immediately.
+* **Gradient maps keep part of their structure.** For both models the gradient map's similarity falls
+  to about 0.5 after the head is randomized, although the model is at chance, and it stays clearly
+  above zero with the whole CNN random (about 0.26 for the CNN; about 0.10 for the fully random ViT).
+  Part of what a gradient map shows is determined by the image and the architecture, not by training.
+* For the fully randomized CNN, Grad-CAM similarity rises again to about 0.2: a random convolutional
+  network still responds to image structure, so its Grad-CAM partly follows the image.
+
+**What this test can and cannot establish.** If a map is unchanged after randomization, the method is
+demonstrably insensitive to those parameters, so the map cannot be an explanation of what they
+learned. That direction is conclusive. The reverse is not: passing the test (the map changes) is
+necessary for faithfulness but not sufficient. A map that changes randomly whenever anything changes
+would also pass. The test also depends on choices: which layers are randomized, how they are
+re-initialized, which similarity measure is used (Spearman on absolute values, SSIM and top-$k$
+overlap can rank methods differently), and how many images are used (twelve here, so the averages are
+rough). Finally, the comparison between the two models is not between equals: Grad-CAM is
+class-specific and is computed from the randomized layer itself, while rollout is class-agnostic and
+sees only attention probabilities. Adebayo et al. also propose a *data randomization* test (retrain
+on shuffled labels and compare), which would require additional training runs and is not done here.
+
+## 6.9 Comparing representations with CKA (extension E2)
+
+Saliency maps explain single predictions. A different question is how the *representations* inside
+the two models compare: does the ViT compute something like the CNN's hierarchy of features, layer by
+layer? Raghu et al. (2021) answered this with **centered kernel alignment** (CKA; Kornblith et al.,
+2019).
+
+Let $\mathbf{X} \in \mathbb{R}^{n\times p_1}$ and $\mathbf{Y}\in\mathbb{R}^{n\times p_2}$ be the
+activations of two layers for the same $n$ images (each image's activation flattened into a row).
+Form the Gram matrices $\mathbf{K} = \mathbf{X}\mathbf{X}^\top$ and $\mathbf{L} = \mathbf{Y}\mathbf{Y}^\top$
+(image-by-image similarities within each layer), center them with
+$\mathbf{H} = \mathbf{I} - \frac{1}{n}\mathbf{1}\mathbf{1}^\top$, and compare:
+
+$$
+\operatorname{HSIC}(\mathbf{K}, \mathbf{L}) = \frac{1}{(n-1)^2}\operatorname{tr}(\mathbf{K}\mathbf{H}\mathbf{L}\mathbf{H}), \qquad
+\operatorname{CKA}(\mathbf{K}, \mathbf{L}) = \frac{\operatorname{HSIC}(\mathbf{K}, \mathbf{L})}{\sqrt{\operatorname{HSIC}(\mathbf{K}, \mathbf{K})\,\operatorname{HSIC}(\mathbf{L}, \mathbf{L})}} \in [0, 1].
+$$
+
+CKA asks whether the two layers arrange the *images* similarly (which pairs of images they consider
+alike), so it can compare layers of different widths and even different architectures. It is
+invariant to orthogonal transformations and isotropic scaling of the features, but not to arbitrary
+invertible linear maps, which would make every pair of wide layers look identical.
+
+**Our representation choices.** For the CNN we take the output of every convolution–BN–ReLU layer
+(six $C\times h\times w$ maps, flattened) and the pooled 256-vector; for the ViT the patch embedding
+($192\times8\times8$), the output of each of the four blocks, and the final LayerNorm, each using all
+65 tokens (class token and patches) flattened. We use 1,000 validation images; the activations are
+stored in half precision and the Gram matrices computed in double precision.
+
+%% code
+#@save
+def center_gram(K: torch.Tensor) -> torch.Tensor:
+    """H K H with H = I - 11^T / n."""
+    return K - K.mean(dim=0, keepdim=True) - K.mean(dim=1, keepdim=True) + K.mean()
+
+
+def cka(K: torch.Tensor, L: torch.Tensor) -> float:
+    """CKA of two Gram matrices (the 1/(n-1)^2 factors cancel)."""
+    Kc, Lc = center_gram(K.double()), center_gram(L.double())
+    return float((Kc * Lc).sum() / torch.sqrt((Kc * Kc).sum() * (Lc * Lc).sum()))
+
+
+def linear_cka(X: torch.Tensor, Y: torch.Tensor) -> float:
+    """Linear CKA of activations X [n, ...] and Y [n, ...] (flattened per example)."""
+    X, Y = X.flatten(1).double(), Y.flatten(1).double()
+    return cka(X @ X.T, Y @ Y.T)
+
+
+@torch.no_grad()
+def layer_grams(model: nn.Module, layer_names: Sequence[str], loader: DataLoader) -> Dict[str, torch.Tensor]:
+    """Linear Gram matrices [n, n] of the flattened outputs of the named layers."""
+    model.eval()
+    dev = next(model.parameters()).device
+    named = dict(model.named_modules())
+    feats: Dict[str, list] = {n: [] for n in layer_names}
+    hooks = [named[n].register_forward_hook(
+        lambda _m, _i, out, n=n: feats[n].append(out.flatten(1).half().cpu())) for n in layer_names]
+    try:
+        for x, _ in loader:
+            model(x.to(dev))
+    finally:
+        for h in hooks:
+            h.remove()
+    grams = {}
+    for n in layer_names:
+        X = torch.cat(feats[n]).to(dev).float()
+        grams[n] = (X @ X.T).double().cpu()
+        feats[n] = None
+    return grams
+
+%% code
+cnn_layers = ["features.block1.0", "features.block1.1", "features.block2.0", "features.block2.1",
+              "features.block3.0", "features.block3.1", "pool"]
+vit_layers = ["patch_embed"] + [f"blocks.{i}" for i in range(len(vit.blocks))] + ["norm"]
+cka_loader = make_eval_loader("val", batch_size=250, max_samples=1000)
+grams = {"cnn": layer_grams(cnn, cnn_layers, cka_loader), "vit": layer_grams(vit, vit_layers, cka_loader)}
+
+# Sanity check of the implementation: CKA is invariant to rotations and scaling of the features.
+torch.manual_seed(0)
+X = torch.randn(200, 30)
+Q, _ = torch.linalg.qr(torch.randn(30, 30))
+print("CKA(X, 3 X Q) =", round(linear_cka(X, 3 * X @ Q), 6), "| CKA(X, random) =",
+      round(linear_cka(X, torch.randn(200, 30)), 3))
+
+%% code
+def cka_matrix(ga: Dict[str, torch.Tensor], gb: Dict[str, torch.Tensor]) -> np.ndarray:
+    return np.array([[cka(ga[a], gb[b]) for b in gb] for a in ga])
+
+
+short_cnn = ["c1.1", "c1.2", "c2.1", "c2.2", "c3.1", "c3.2", "pool"]
+short_vit = ["embed"] + [f"blk{i}" for i in range(len(vit.blocks))] + ["norm"]
+panels = [("CNN vs CNN", cka_matrix(grams["cnn"], grams["cnn"]), short_cnn, short_cnn),
+          ("ViT vs ViT", cka_matrix(grams["vit"], grams["vit"]), short_vit, short_vit),
+          ("CNN (rows) vs ViT (columns)", cka_matrix(grams["cnn"], grams["vit"]), short_cnn, short_vit)]
+fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
+for ax, (title, mat, rl, cl) in zip(axes, panels):
+    im = ax.imshow(mat, vmin=0, vmax=1, cmap="magma", origin="lower")
+    ax.set_xticks(range(len(cl)), cl, rotation=45, fontsize=8)
+    ax.set_yticks(range(len(rl)), rl, fontsize=8)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            ax.text(j, i, f"{mat[i, j]:.2f}", ha="center", va="center", fontsize=6,
+                    color="white" if mat[i, j] < 0.6 else "black")
+    ax.set_title(title, fontsize=9)
+fig.colorbar(im, ax=axes, fraction=0.02);
+
+%% md
+How to read the three panels:
+
+* **Within the CNN** (left), the two layers of each block are similar (0.90 for block 1, 0.93 for
+  block 2), and similarity decays quickly across the pooling stages: the first layer and the pooled
+  output have a CKA of only 0.21. The two layers of block 3 are less alike (0.62); the last layer is
+  almost identical to the pooled vector (0.95).
+* **Within the ViT** (middle), blocks 1–3 are highly similar to each other (0.78–0.88) and the decay is
+  slower than in the CNN: even the patch embedding and the final LayerNorm still have a CKA of 0.33,
+  and block 0 sits between the embedding and the later blocks. This matches the observation of Raghu
+  et al. (2021) that ViT representations are more uniform across depth than those of CNNs, which
+  change in distinct stages.
+* **Across models** (right; rows are CNN layers, columns ViT layers), the early layers correspond
+  well: the CNN's first layer matches the ViT's patch embedding (0.87), and the CNN's layers in
+  blocks 1–2 match ViT blocks 0–1 (0.64–0.82). At the top, the CNN's last layer and pooled vector
+  match the ViT's final LayerNorm best (0.63–0.65). The middle of the ViT (blocks 2 and 3) has no good
+  counterpart in the CNN: their best matches are 0.54 and 0.52. The two networks start and end with similar
+  arrangements of the images but take different routes in between.
+
+CKA is a summary over a thousand images of how the layers arrange those images, not a statement about
+any single feature, and with linear CKA a few high-variance directions can dominate the score. It
+complements, and does not replace, the per-image maps above.
+
+## Summary
+
+* Saliency maps can be plausible without being faithful; faithfulness needs experiments.
+* Gradient-based maps (vanilla, SmoothGrad, Integrated Gradients) and occlusion work for both models
+  and allow a like-for-like comparison. Integrated Gradients satisfies completeness.
+* Grad-CAM weights the last CNN feature maps by averaged gradients; for a GAP-plus-linear head it is
+  exactly the class activation map. On a ViT it is not native, and on the last block it is blank.
+* Attention rollout multiplies head-averaged, residual-corrected attention matrices. It ignores
+  values, MLPs and the head, and it is not class-specific.
+* Model-randomization sanity checks reveal which maps depend on the trained parameters. Randomizing
+  the last ViT MLP leaves rollout unchanged by construction. Failing the test is conclusive;
+  passing it is not. Here Grad-CAM changed completely when the CNN's last block was randomized
+  (Spearman $-0.06$); rollout did not react to a randomized head at all and kept a Spearman of 0.74
+  with a randomized last block, partly because a re-initialized ViT block is close to the identity
+  (accuracy 0.799 to 0.690).
+* Linear CKA compares whole layers across architectures by how they arrange the same images. The CNN
+  changes its representation in stages; the ViT's blocks are more uniform. The two networks match
+  well at the start and reasonably at the end, but not in the middle.
+
+## References
+
+* J. Adebayo, J. Gilmer, M. Muelly, I. Goodfellow, M. Hardt, B. Kim. Sanity checks for saliency maps. *NeurIPS*, 2018.
+* K. Simonyan, A. Vedaldi, A. Zisserman. Deep inside convolutional networks: Visualising image classification models and saliency maps. *ICLR Workshop*, 2014.
+* D. Smilkov, N. Thorat, B. Kim, F. Viégas, M. Wattenberg. SmoothGrad: removing noise by adding noise. arXiv:1706.03825, 2017.
+* M. Sundararajan, A. Taly, Q. Yan. Axiomatic attribution for deep networks (Integrated Gradients). *ICML*, 2017.
+* M. D. Zeiler, R. Fergus. Visualizing and understanding convolutional networks. *ECCV*, 2014.
+* B. Zhou, A. Khosla, A. Lapedriza, A. Oliva, A. Torralba. Learning deep features for discriminative localization (CAM). *CVPR*, 2016.
+* R. R. Selvaraju et al. Grad-CAM: Visual explanations from deep networks via gradient-based localization. *ICCV*, 2017.
+* S. Abnar, W. Zuidema. Quantifying attention flow in Transformers. *ACL*, 2020.
+* H. Chefer, S. Gur, L. Wolf. Transformer interpretability beyond attention visualization. *CVPR*, 2021.
+* Z. Wang, A. C. Bovik, H. R. Sheikh, E. P. Simoncelli. Image quality assessment: from error visibility to structural similarity (SSIM). *IEEE TIP*, 2004.
+* S. Kornblith, M. Norouzi, H. Lee, G. Hinton. Similarity of neural network representations revisited. *ICML*, 2019.
+* M. Raghu, T. Unterthiner, S. Kornblith, C. Zhang, A. Dosovitskiy. Do vision transformers see like convolutional neural networks? *NeurIPS*, 2021.
+* C. Molnar. *Interpretable Machine Learning*, 2nd ed., 2022, Ch. 10 (neural network interpretation). https://christophm.github.io/interpretable-ml-book/
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §11.8 (Vision Transformers). https://d2l.ai

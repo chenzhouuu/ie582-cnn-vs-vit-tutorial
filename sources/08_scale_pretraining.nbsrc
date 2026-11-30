@@ -1,0 +1,563 @@
+%% md
+# 8. Data Scale and Pre-training
+
+Notebook 04 found that, trained from scratch on 45,000 CIFAR-10 images, the SmallCNN clearly beats a
+SmallViT of the same size. The Vision Transformer paper (Dosovitskiy et al., 2021) reports the
+opposite ranking for large models pre-trained on hundreds of millions of images. Both can be true at
+the same time, and this notebook explains how. We first read what the ViT paper actually measured and
+how its authors interpret it, then run our own small data-scaling experiment, and finally fine-tune a
+CNN and a ViT that were *pre-trained* on ImageNet.
+
+**Outline.** 8.1 What the ViT paper shows · 8.2 Inductive bias as a prior · 8.3 Confounders ·
+8.4 Our own data-scaling experiment · 8.5 Same data, same number of steps · 8.6 Fine-tuning
+pre-trained models · 8.7 Linear probes · 8.8 Putting it together
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+sfx = "_quick" if QUICK else ""
+print("device:", device, "| QUICK:", QUICK)
+
+%% md
+## 8.1 What the ViT paper shows (Section 4.3)
+
+Dosovitskiy et al. pre-train models on three datasets of increasing size and then transfer them to
+downstream tasks:
+
+| Pre-training dataset | Images | Classes |
+|---|---|---|
+| ImageNet (ILSVRC-2012) | 1.3M | 1k |
+| ImageNet-21k | 14M | 21k |
+| JFT-300M (Google-internal) | 303M | 18k |
+
+Two experiments in Section 4.3 ("Pre-training data requirements") address the question *how much data
+does a ViT need?*
+
+**Figure 3: pre-training dataset size, fine-tuned to ImageNet.** ViTs of several sizes (Base, Large,
+Huge) are pre-trained on each of the three datasets and then fine-tuned on ImageNet. For comparison,
+the figure shows the range of results of BiT models (Big Transfer; Kolesnikov et al., 2020), which are
+large ResNets pre-trained on the same data. To help ViTs on the smaller datasets the authors tune
+three regularization hyperparameters (weight decay, dropout, label smoothing). Findings:
+
+* Pre-trained on ImageNet only, ViT-Large is *worse* than ViT-Base, despite the regularization, and
+  the BiT ResNets are better than the ViTs.
+* With ImageNet-21k the ViT sizes perform similarly to each other.
+* Only with JFT-300M do larger ViTs show their full benefit, and the best ViTs then overtake the BiT
+  ResNets.
+
+**Figure 4: random subsets of JFT-300M, few-shot linear evaluation.** To remove the effect of
+regularization tuning, models are trained on random subsets of 9M, 30M and 90M images and on the
+full 300M, *with the same hyperparameters for all subset sizes and no extra regularization* (early
+stopping keeps the best validation accuracy). Instead of full fine-tuning, the learned
+representations are evaluated with a cheap **few-shot linear probe** (a linear classifier fitted on a
+handful of labelled ImageNet images per class on top of frozen features). The comparison is between
+models of comparable computational cost, e.g. ViT-B/32 versus ResNet50 and ViT-L/16 versus
+ResNet152x2. Findings:
+
+* On the smallest subsets the ViTs overfit more and are clearly worse than their ResNet counterparts.
+* As the subset grows the ViTs catch up and, from roughly 90M images on, they are better.
+
+**The authors' interpretation.** "This result reinforces the intuition that the convolutional
+inductive bias is useful for smaller datasets, but for larger ones, learning the relevant patterns
+directly from data is sufficient, even beneficial." The CNN's built-in locality and weight sharing are
+correct enough to help when data is scarce, but they also restrict what the network can represent;
+with enough data, the less constrained ViT learns representations at least as good.
+
+The sketch below shows the *shape* of the claim. It is a schematic drawn by hand for this tutorial,
+not a reproduction of the paper's figures: the curves carry no numbers from the paper.
+
+%% code
+n = np.logspace(0, np.log10(300), 200)                  # pre-training images, in millions (log axis)
+cnn_curve = 1 - 0.55 * n ** -0.18                       # arbitrary smooth shapes, for illustration only
+vit_curve = 1 - 0.80 * n ** -0.30
+fig, ax = plt.subplots(figsize=(6.4, 3.4))
+ax.plot(n, cnn_curve, label="CNN (strong inductive bias)")
+ax.plot(n, vit_curve, label="ViT (weak inductive bias)")
+for x, lab in [(1.3, "ImageNet"), (14, "ImageNet-21k"), (300, "JFT-300M")]:
+    ax.axvline(x, color="gray", lw=0.8, ls=":")
+    ax.text(x * 1.05, 0.52, lab, fontsize=8, rotation=90, va="bottom")
+ax.set(xscale="log", xlabel="pre-training images (millions, log scale)",
+       ylabel="downstream accuracy", yticks=[],
+       title="SCHEMATIC (qualitative shape only, not the paper's data)")
+ax.legend(fontsize=8, loc="lower right")
+fig.tight_layout()
+
+%% md
+## 8.2 Inductive bias as a prior
+
+A useful way to think about this is the **bias–variance trade-off** (Goodfellow et al., 2016, §5.4).
+An architecture defines a hypothesis class $\mathcal{H}$, the set of functions it can represent with
+any weights. The expected error of a learned model decomposes, informally, into
+
+$$
+\text{error} \;\approx\; \underbrace{\min_{h\in\mathcal{H}} \text{error}(h)}_{\text{approximation (bias)}}
+\;+\; \underbrace{\text{error}(\hat h_n) - \min_{h\in\mathcal{H}} \text{error}(h)}_{\text{estimation (variance), shrinks with } n} .
+$$
+
+A strong inductive bias makes $\mathcal{H}$ smaller *in the right places*: translated copies of a
+pattern share one detector, and distant pixels interact only after several layers. If the
+assumptions are right, the approximation term barely grows while the estimation term, which depends
+on how many functions the data must rule out, shrinks a lot. That is the small-data regime. As the
+number of training images $n$ grows, the estimation term shrinks for every architecture, and the
+approximation term becomes what limits performance. A model that assumes less then has more room to
+fit patterns that the built-in assumptions would exclude, such as long-range interactions from the
+first layer on.
+
+In Bayesian language, an architecture is a **prior** over functions. Data can override a weak prior
+with enough evidence; a strong prior helps when evidence is scarce and costs little if it is right.
+Data augmentation (Notebooks 00 and 04) is a second way to supply prior knowledge: it adds the
+invariances to the *data* rather than to the architecture. Steiner et al. (2022) found that, for ViTs,
+a good combination of augmentation and regularization has about the same effect as ten times more
+pre-training data.
+
+## 8.3 Confounders: what else changes along the x-axis?
+
+The interpretation above is plausible, but the experiments do not isolate inductive bias. When
+reading Figures 3 and 4, keep these other differences in mind:
+
+1. **Model size and compute.** ViTs and ResNets of "comparable" cost are matched only roughly, and
+   larger datasets are used with larger models and longer training. Section 4.4 of the paper studies
+   performance against pre-training compute, which is a different axis from dataset size.
+2. **Training recipe and regularization.** Figure 3 tunes weight decay, dropout and label smoothing;
+   Figure 4 uses none on small subsets. Neither uses the strong augmentation (RandAugment, Mixup,
+   CutMix) and distillation with which DeiT (Touvron et al., 2021) trained competitive ViTs on
+   ImageNet-1k alone. Part of the "data hunger" is recipe hunger.
+3. **Pre-training duration.** With a fixed number of epochs, a larger dataset also means more
+   optimizer steps. More data and more training are confounded unless steps are controlled (§8.5).
+4. **Architecture details beyond attention.** BiT ResNets use Group Normalization and Weight
+   Standardization; ViTs use LayerNorm, GELU, a class token, patches of 16 or 32 pixels. "CNN versus
+   ViT" compares whole design packages. Later CNNs modernized with Transformer-style choices
+   (ConvNeXt; Liu et al., 2022) match comparable Transformers, which suggests the package matters as
+   much as attention itself.
+5. **Resolution.** Models are fine-tuned at a higher resolution than they were pre-trained at
+   ("It is often beneficial to fine-tune at higher resolution than pre-training", §3.2; e.g. 512 pixels
+   for ViT-L/16 in their Table 2), where a ViT gets more tokens; the effect of the patch size
+   interacts with resolution.
+6. **Evaluation protocol.** Figure 4 uses a few-shot linear probe, which rewards representations that
+   are linearly separable with very few labels. Full fine-tuning, and other downstream tasks, can
+   rank models differently.
+
+None of this means the conclusion is wrong; it means the figures support "with *this* recipe, ViTs
+need more data than BiT ResNets", and the attribution to inductive bias is an interpretation.
+
+**Why the paper's conclusions need not hold for our models.** Our setting differs on almost every
+axis: about a million parameters instead of 86–632 million, $32\times32$ images with $4\times4$
+patches instead of $224\times224$ images with $16\times16$ patches, 45k images instead of millions,
+training from scratch for 30 epochs instead of pre-training and transfer, and a small VGG-style CNN
+instead of a BiT ResNet. The *direction* of the paper's small-data finding (CNNs win when data is
+scarce) agrees with what we saw in Notebook 04, but there is no reason to expect the crossover point,
+or even a crossover, within the range of data we can afford. The next two sections measure our own
+data-scaling curve; §8.6 then gives the ViT what it was designed for: large-scale pre-training.
+
+## 8.4 Our own data-scaling experiment
+
+We train both models with the unchanged Notebook-04 recipe (30 epochs, AdamW, warm-up and cosine
+decay, crop-and-flip augmentation) on the first $n$ of the 45,000 training images, for
+$n \in \{2{,}500,\ 5{,}000,\ 11{,}250,\ 22{,}500\}$, and add the two baselines trained on all 45,000.
+Validation always uses the same 5,000 held-out images. (Each subset is a prefix of the fixed random
+permutation of Notebook 00, so smaller subsets are contained in larger ones and all classes are
+represented in roughly equal numbers.)
+
+A fixed number of *epochs* means that a smaller dataset also gets fewer *optimizer steps*: with batch
+size 128, 30 epochs are $30 \cdot \lceil n/128 \rceil$ steps, from 600 steps at $n = 2{,}500$ to
+10,560 at $n = 45{,}000$. The curve below therefore varies data and training length together, as the
+ViT paper's Figure 3 does. §8.5 separates the two at one data size.
+
+%% code
+#@save
+SCALING_SIZES = (2_500, 5_000, 11_250, 22_500)
+SCALING = {
+    f"{prefix}_n{n}": replace(cfg, subset=n)
+    for n in SCALING_SIZES
+    for prefix, cfg in [("cnn", BASELINES["cnn"]), ("vit_p4", BASELINES["vit_p4"])]
+}
+
+%% code
+for name, cfg in SCALING.items():
+    steps = cfg.epochs * math.ceil(cfg.subset / cfg.batch_size)
+    print(f"{name:16s} {cfg.subset:6d} images, {cfg.epochs} epochs, {steps:6d} optimizer steps")
+
+
+def run_or_load(name: str, cfg: TrainConfig) -> nn.Module:
+    """In QUICK mode keep the subset size but train for only 2 epochs (under a _quick name)."""
+    if QUICK:
+        return train_model(name + "_quick", replace(cfg, epochs=2), verbose=False)
+    return train_or_load(name, cfg, retrain=RETRAIN)
+
+
+scaling_models = {name: run_or_load(name, cfg) for name, cfg in SCALING.items()}
+if not QUICK:
+    scaling_models.update(load_baselines(retrain=RETRAIN))
+
+%% code
+sizes = list(SCALING_SIZES) + ([45_000] if not QUICK else [])
+acc = {"cnn": [], "vit_p4": []}
+for arch in acc:
+    for n in sizes:
+        run = arch if n == 45_000 else f"{arch}_n{n}{sfx}"
+        acc[arch].append(load_summary(run)["final_val_acc"])
+scaling_table = pd.DataFrame({"images": sizes, "CNN val acc": acc["cnn"],
+                              "ViT val acc": acc["vit_p4"]}).set_index("images")
+scaling_table["CNN - ViT"] = scaling_table["CNN val acc"] - scaling_table["ViT val acc"]
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.6))
+axes[0].plot(sizes, acc["cnn"], "o-", label="SmallCNN")
+axes[0].plot(sizes, acc["vit_p4"], "s-", label="SmallViT (p=4)")
+axes[0].set(xscale="log", xlabel="training images (log scale)", ylabel="validation accuracy",
+            title="Accuracy vs. training-set size (30 epochs each)")
+axes[0].legend()
+axes[1].plot(sizes, scaling_table["CNN - ViT"], "o-", color="C2")
+axes[1].axhline(0, color="gray", lw=0.8)
+axes[1].set(xscale="log", xlabel="training images (log scale)", ylabel="CNN minus ViT",
+            title="Accuracy gap")
+for ax in axes:
+    ax.set_xticks(sizes)
+    ax.set_xticklabels([f"{s // 1000}k" if s >= 10_000 else f"{s / 1000:g}k" for s in sizes])
+    ax.minorticks_off()                       # hide the default 3x10^3, 4x10^3, ... labels
+fig.tight_layout()
+scaling_table.round(4)
+
+%% md
+Both models improve steadily with more data, but at very different rates. From 2,500 to 45,000 images
+the CNN goes from 68.3% to 90.1% validation accuracy (+21.7 points), the ViT from 45.2% to 79.7%
+(+34.6 points). On the logarithmic x-axis the ViT curve is close to a straight line, gaining 8–10
+points every time the data roughly doubles, while the CNN curve bends: it gains 6.5 and 8.0 points over
+the first two steps but only 4.3 and 3.0 over the last two. As a result the gap in the right panel
+shrinks from 23.2 points at 2,500 images to 22.0, 20.8, 15.1 and finally 10.4 points at 45,000.
+
+This is the pattern the inductive-bias explanation predicts: with little data the CNN's built-in
+assumptions are worth a lot, and every additional image helps the ViT more than the CNN. Two cautions.
+First, part of the CNN's flattening is a ceiling effect: as accuracy approaches the low 90s there is
+simply less error left to remove, so "gains fewer points" partly means "has less to gain". Second,
+the gap is still 10 points at our largest size. Drawing straight lines through these five points to
+predict where (or whether) they cross is unreliable: 45k images is four orders of magnitude below
+JFT-300M, and the CNN curve is already visibly not a straight line.
+
+## 8.5 Same data, same number of steps
+
+To separate "more images" from "more training", we repeat the $n = 5{,}000$ runs with the number of
+epochs scaled up so that the number of optimizer steps equals that of the full 45k runs:
+$30 \cdot 45{,}000 / 5{,}000 = 270$ epochs, with the warm-up also scaled to the same number of steps
+(18 epochs). Each of these runs costs about as much as a full baseline run.
+
+%% code
+#@save
+EQUAL_STEPS = {
+    f"{prefix}_n5000_steps": replace(cfg, subset=5_000, epochs=270, warmup_epochs=18.0)
+    for prefix, cfg in [("cnn", BASELINES["cnn"]), ("vit_p4", BASELINES["vit_p4"])]
+}
+
+%% code
+equal_models = {name: run_or_load(name, cfg) for name, cfg in EQUAL_STEPS.items()}
+rows = []
+for arch, label in [("cnn", "CNN"), ("vit_p4", "ViT p=4")]:
+    rows.append({
+        "model": label,
+        "5k images, 30 epochs": load_summary(f"{arch}_n5000{sfx}")["final_val_acc"],
+        "5k images, 270 epochs (same steps as 45k)": load_summary(f"{arch}_n5000_steps{sfx}")["final_val_acc"],
+        "45k images, 30 epochs": (load_summary(arch)["final_val_acc"] if not QUICK else float("nan")),
+    })
+pd.DataFrame(rows).set_index("model").round(4)
+
+%% code
+if not QUICK:
+    plot_histories(["cnn_n5000_steps", "vit_p4_n5000_steps"], ["CNN, 5k x 270 ep.", "ViT, 5k x 270 ep."]);
+
+%% md
+Training nine times longer on the same 5,000 images helps both models: the CNN goes from 74.8% to
+79.6% (+4.8 points), the ViT from 52.8% to 59.9% (+7.1). Nine times more *distinct* images at the same
+number of steps helps far more: from the 270-epoch runs to the 45k runs the CNN gains another 10.5
+points (to 90.1%) and the ViT another 19.8 points (to 79.7%). So the curve of §8.4 is mostly a data
+effect, not a training-length effect, and the ViT benefits more than the CNN from both.
+
+The training curves show why longer training on few images runs out. Both models drive the training
+loss essentially to zero (online training accuracy reaches 99–100%), i.e. they memorize the 5,000
+images. The CNN's validation loss is lowest around epoch 50–90 (about 0.9) and then settles near 1.1,
+while its validation accuracy levels off around 79–80% after roughly 120 epochs. The ViT overfits more
+visibly: its validation loss is lowest around epoch 75–85 (about 1.2) and then climbs steadily to 2.3
+by the end, while its validation accuracy stays flat at about 60% from epoch 110 on. A rising
+validation loss with flat accuracy means the model becomes ever more confident on the validation
+images it gets wrong, the overfitting pattern of Notebook 04 §4.7 in its clearest form.
+
+## 8.6 Fine-tuning pre-trained models
+
+The ViT paper never trains ViTs from scratch on a small dataset: it pre-trains on a large one and
+**transfers**. We do the same with two standard models whose ImageNet-1k weights ship with
+`torchvision`:
+
+* **ResNet-18** (He et al., 2016): 11.7M parameters, a residual CNN.
+* **ViT-B/16** (Dosovitskiy et al., 2021): 86M parameters, $16\times16$ patches at $224\times224$
+  (196 tokens plus the class token), 12 blocks of width 768. The `IMAGENET1K_V1` weights were trained
+  on ImageNet-1k with a DeiT-style recipe.
+
+**Why we import these two models.** Everywhere else in the tutorial the models are built from scratch
+so that every line can be read. Pre-trained weights, however, are tied to the exact module structure
+and parameter names of the implementation that produced them, so using them means using that
+implementation. The architectures themselves contain nothing we have not built: a ResNet is a CNN with
+residual connections (Notebook 01), and `vit_b_16` is our SmallViT with more and wider blocks. What
+this section teaches is transfer learning, not architecture.
+
+**Adapting the input.** Both models expect $224\times224$ images standardized with the ImageNet
+statistics. Rather than change the data pipeline, a wrapper module upsamples our raw $[0,1]$ CIFAR
+images bilinearly to $224\times224$ and normalizes them as its first operations, in the same way that
+our own models start with `Normalize`. Upsampling adds no information: the fine-tuned models still
+see only $32\times32$ worth of detail, spread over $224\times224$ pixels. The 1000-class ImageNet head
+is replaced by a freshly initialized 10-class linear layer.
+
+%% code
+#@save
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class PretrainedClassifier(nn.Module):
+    """A torchvision ImageNet model for raw [0,1] CIFAR images: resize -> ImageNet
+    normalization -> backbone -> new num_classes head. The only imported architectures
+    in the tutorial (pre-trained weights require the implementation that produced them)."""
+
+    def __init__(self, arch: str, num_classes: int = 10, pretrained: bool = True,
+                 size: int = 224):
+        super().__init__()
+        self.arch, self.size = arch, size
+        self.normalize = Normalize(IMAGENET_MEAN, IMAGENET_STD)
+        tvm = torchvision.models
+        if arch == "resnet18":
+            net = tvm.resnet18(weights=tvm.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None,
+                                progress=False)
+            net.fc = nn.Linear(net.fc.in_features, num_classes)
+        elif arch == "vit_b_16":
+            net = tvm.vit_b_16(weights=tvm.ViT_B_16_Weights.IMAGENET1K_V1 if pretrained else None,
+                                progress=False)
+            net.heads.head = nn.Linear(net.heads.head.in_features, num_classes)
+        else:
+            raise ValueError(f"unknown arch {arch!r}")
+        self.net = net
+
+    def prepare(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw [b,3,32,32] in [0,1] -> [b,3,size,size], ImageNet-standardized."""
+        x = F.interpolate(x, size=(self.size, self.size), mode="bilinear", align_corners=False)
+        return self.normalize(x)
+
+    def embed(self, x: torch.Tensor) -> torch.Tensor:
+        """Penultimate features (the input of the classification head)."""
+        n, x = self.net, self.prepare(x)
+        if self.arch == "resnet18":
+            x = n.maxpool(n.relu(n.bn1(n.conv1(x))))
+            x = n.layer4(n.layer3(n.layer2(n.layer1(x))))
+            return torch.flatten(n.avgpool(x), 1)
+        x = n._process_input(x)                                   # patch embedding
+        x = torch.cat([n.class_token.expand(x.size(0), -1, -1), x], dim=1)
+        return n.encoder(x)[:, 0]                                 # pos. embedding, blocks, LN
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(self.prepare(x))
+
+
+@register_model("resnet18_pretrained")
+class PretrainedResNet18(PretrainedClassifier):
+    def __init__(self, **kwargs):
+        super().__init__("resnet18", **kwargs)
+
+
+@register_model("vitb16_pretrained")
+class PretrainedViTB16(PretrainedClassifier):
+    def __init__(self, **kwargs):
+        super().__init__("vit_b_16", **kwargs)
+
+%% code
+for name in ["resnet18_pretrained", "vitb16_pretrained"]:
+    m = build_model(name).to(device).eval()
+    x = torch.rand(2, 3, 32, 32, device=device)
+    with torch.no_grad():
+        print(f"{name:20s} {count_params(m) / 1e6:6.1f}M parameters | "
+              f"input {tuple(x.shape)} -> model sees {tuple(m.prepare(x).shape)} -> "
+              f"features {tuple(m.embed(x).shape)} -> logits {tuple(m(x).shape)}")
+del m
+
+%% md
+**The fine-tuning recipe.** We reuse `train_model` from Notebook 04 with a configuration suited to
+transfer learning:
+
+* **Small learning rate.** The pre-trained weights are already good; large updates would destroy
+  them before the new head has learned anything useful. We use $10^{-4}$ for ResNet-18 and
+  $3\times10^{-5}$ for ViT-B/16, with a short warm-up (0.3 epochs) and cosine decay.
+* **No weight decay.** The ViT paper fine-tunes without weight decay. It also sidesteps a detail:
+  our `param_groups` rule recognizes the SmallViT's `cls_token` and `pos_embed` by name, while
+  torchvision calls them `class_token` and `pos_embedding`.
+* **Few epochs.** Three passes over the 45k images are enough to adapt; the expensive learning
+  happened during pre-training.
+* **Mixed precision** (`amp=True`) roughly halves time and memory for these larger models.
+* **Batch size 64 for ViT-B/16**, so that the run also fits on a 16 GB GPU such as Colab's T4.
+
+All layers are updated ("full fine-tuning"). Crop-and-flip augmentation is applied at $32\times32$,
+before the upsampling.
+
+%% code
+#@save
+FINETUNE = {
+    "resnet18_ft": TrainConfig(model="resnet18_pretrained", epochs=3, batch_size=128, lr=1e-4,
+                               weight_decay=0.0, warmup_epochs=0.3, amp=True),
+    "vitb16_ft": TrainConfig(model="vitb16_pretrained", epochs=3, batch_size=64, lr=3e-5,
+                             weight_decay=0.0, warmup_epochs=0.3, amp=True),
+}
+
+%% code
+ft_models = {name: train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN)
+             for name, cfg in FINETUNE.items()}
+
+%% code
+rows = []
+for name, label in [("cnn", "SmallCNN, from scratch"), ("vit_p4", "SmallViT p=4, from scratch"),
+                    ("resnet18_ft", "ResNet-18, ImageNet pre-trained, fine-tuned"),
+                    ("vitb16_ft", "ViT-B/16, ImageNet pre-trained, fine-tuned")]:
+    run = name + sfx
+    if not (RESULTS_DIR / run / "summary.json").exists():
+        continue                       # e.g. QUICK mode: the scratch baselines were not trained here
+    s = load_summary(run)
+    rows.append({"model": label, "parameters (M)": s["parameters"] / 1e6,
+                 "epochs": json.loads((RESULTS_DIR / run / "config.json").read_text())["config"]["epochs"],
+                 "val acc": s["final_val_acc"], "train min": s["train_minutes"],
+                 "peak GPU MB": s["peak_gpu_mb"]})
+pd.DataFrame(rows).set_index("model").round(3)
+
+%% md
+Pre-training changes the picture completely. After only three epochs on CIFAR-10, the fine-tuned
+ResNet-18 reaches 94.9% and the fine-tuned ViT-B/16 98.1% validation accuracy, against 90.1% (SmallCNN)
+and 79.7% (SmallViT) trained from scratch for 30 epochs. The ViT-B/16 is at 97.0% after its first
+epoch already. The ranking between the two architectures is reversed: with ImageNet pre-training the
+Transformer is the better model, by 3.2 points, and its error (1.9%) is less than half the ResNet's
+(5.1%). This is the direction the ViT paper's argument predicts once the model has seen enough data
+(here 1.3M ImageNet images) for its weak inductive bias to stop being the limiting factor.
+
+The comparison is not controlled, though: ViT-B/16 has almost eight times as many parameters as
+ResNet-18, processes 197 tokens at $224\times224$, and its weights were produced with a different
+(DeiT-style) recipe. The cost shows in the table: 5.7 minutes and 5.9 GB of peak GPU memory for three
+epochs, against 0.9 minutes and 1.9 GB for the ResNet-18 (and 1.7 and 2.3 minutes for 30 epochs of our
+small models).
+
+## 8.7 Linear probes: how good are the frozen representations?
+
+Fine-tuning changes all weights, so it measures how well a network *adapts*. The few-shot linear
+evaluation of the ViT paper's Figure 4 instead freezes the pre-trained network and fits only a linear
+classifier on its features, measuring how much task-relevant information the representation already
+contains. We do this with the ImageNet weights (no CIFAR-10 fine-tuning): extract the penultimate
+features of all training and validation images once, standardize them, and fit a multinomial logistic
+regression (a single `nn.Linear` trained with cross-entropy and a little weight decay).
+
+%% code
+#@save
+@torch.no_grad()
+def extract_features(model: nn.Module, loader: DataLoader, amp: bool = True
+                     ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Penultimate features (model.embed) and labels of a loader, eval mode, on the CPU."""
+    dev = next(model.parameters()).device
+    model.eval()
+    feats, labels = [], []
+    for x, y in loader:
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=amp and dev.type == "cuda"):
+            feats.append(model.embed(x.to(dev, non_blocking=True)).float().cpu())
+        labels.append(y)
+    return torch.cat(feats), torch.cat(labels)
+
+
+def fit_linear_probe(train_x: torch.Tensor, train_y: torch.Tensor, val_x: torch.Tensor,
+                     val_y: torch.Tensor, epochs: int = 100, lr: float = 1e-3,
+                     weight_decay: float = 1e-4, batch_size: int = 1024, seed: int = 0
+                     ) -> Dict[str, float]:
+    """Multinomial logistic regression on standardized frozen features."""
+    torch.manual_seed(seed)
+    dev = get_device()
+    mu, sd = train_x.mean(0), train_x.std(0) + 1e-6
+    tx, vx = ((train_x - mu) / sd).to(dev), ((val_x - mu) / sd).to(dev)
+    ty, vy = train_y.to(dev), val_y.to(dev)
+    probe = nn.Linear(tx.size(1), int(ty.max()) + 1).to(dev)
+    opt = torch.optim.AdamW(probe.parameters(), lr=lr, weight_decay=weight_decay)
+    for _ in range(epochs):
+        for idx in torch.randperm(tx.size(0), device=dev).split(batch_size):
+            loss = F.cross_entropy(probe(tx[idx]), ty[idx])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+    with torch.no_grad():
+        return {"train acc": (probe(tx).argmax(-1) == ty).float().mean().item(),
+                "val acc": (probe(vx).argmax(-1) == vy).float().mean().item()}
+
+%% code
+probe_loaders = make_loaders(batch_size=256, augment="none", subset=2000 if QUICK else 0)
+probe_rows = []
+for name, label in [("resnet18_pretrained", "ResNet-18 (ImageNet, frozen)"),
+                    ("vitb16_pretrained", "ViT-B/16 (ImageNet, frozen)")]:
+    backbone = build_model(name).to(device)
+    t0 = time.perf_counter()
+    tr_x, tr_y = extract_features(backbone, probe_loaders["train_clean"])
+    va_x, va_y = extract_features(backbone, probe_loaders["val"])
+    res = fit_linear_probe(tr_x, tr_y, va_x, va_y, epochs=20 if QUICK else 100)
+    probe_rows.append({"model": label, "feature dim": tr_x.size(1), **res,
+                       "seconds": time.perf_counter() - t0})
+    del backbone
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+pd.DataFrame(probe_rows).set_index("model").round(4)
+
+%% md
+A linear classifier on frozen ImageNet features, with no gradient step through the backbone,
+reaches 87.7% with ResNet-18 features and 95.0% with ViT-B/16 features. The ViT-B/16 probe alone beats
+every model trained from scratch in this tutorial and matches the *fully fine-tuned* ResNet-18 (94.9%);
+the ResNet-18 probe stays below our SmallCNN trained from scratch (90.1%). Fine-tuning then adds 7.3
+points for ResNet-18 but only 3.1 for ViT-B/16: the Transformer's ImageNet representation already
+contains most of what CIFAR-10 needs, whereas the ResNet has to adapt its features more. Both networks
+saw the same 1.3M ImageNet images, the small end of the ViT paper's data axis; the size and recipe
+differences noted in §8.6 apply here too.
+
+## 8.8 Putting it together
+
+Three regimes, three different answers to "CNN or ViT?":
+
+| Regime | Data the model learned from | What we observed / what the literature reports |
+|---|---|---|
+| From scratch, small data | 2.5k–45k CIFAR-10 images | the CNN wins at every size; the gap shrinks from 23 to 10 points (§8.4) |
+| Pre-trained on ImageNet-1k, transferred | 1.3M + 45k images | both far better than from scratch; ViT-B/16 98.1% vs ResNet-18 94.9% (§8.6) |
+| Pre-trained on 100M+ images | ImageNet-21k / JFT-300M | large ViTs match or beat large CNNs (Dosovitskiy et al.) |
+
+Our from-scratch results therefore do not contradict Dosovitskiy et al.: they sit at the small-data end
+of the paper's own Figure 4, where the paper also finds CNNs ahead. What they cannot tell us is where
+(or whether) the crossover would occur for models of our size, because model size, resolution, patch
+size, recipe and evaluation all differ from the paper's setting (§8.3).
+
+Practical consequences:
+
+* **Little data, no pre-trained model:** prefer a CNN, or a ViT with convolutional ingredients
+  (a convolutional stem, local attention; Notebook 05) and strong augmentation.
+* **A pre-trained model is available:** transfer it. Both CNNs and ViTs transfer well, and fine-tuning
+  for three epochs beat our small models trained from scratch: by 4.9 points for ResNet-18
+  (94.9% vs 90.1%, roughly halving the error) and by 8.1 points for ViT-B/16 (98.1%), at the price of
+  much larger models.
+* **Comparing architectures:** match the recipe, the compute and the data before attributing a
+  difference to inductive bias.
+
+## Summary
+
+* The ViT paper shows that ViTs need more pre-training data than BiT ResNets to reach their best
+  performance, and attributes this to the CNN's stronger inductive bias.
+* That attribution is an interpretation: model size, compute, training length, recipe, architecture
+  details, resolution and the evaluation protocol change along with the data size.
+* In our own experiment the CNN is ahead at every training-set size, but the ViT improves faster:
+  the gap shrinks from 23.2 points at 2,500 images to 10.4 points at 45,000. Equal-step controls show
+  that this is mainly an effect of more distinct images, not of more training steps.
+* ImageNet pre-training followed by three epochs of fine-tuning gives 94.9% (ResNet-18) and 98.1%
+  (ViT-B/16); with pre-training, the ViT is the better of the two, and even its frozen features with a
+  linear probe (95.0%) beat every model trained from scratch.
+
+## References
+
+* A. Dosovitskiy et al. An image is worth 16x16 words: Transformers for image recognition at scale. *ICLR*, 2021 (Section 4.3, Figures 3–4; Section 4.4 for compute).
+* A. Kolesnikov et al. Big Transfer (BiT): General visual representation learning. *ECCV*, 2020.
+* H. Touvron et al. Training data-efficient image transformers & distillation through attention. *ICML*, 2021.
+* A. Steiner et al. How to train your ViT? Data, augmentation, and regularization in vision transformers. *TMLR*, 2022.
+* Z. Liu et al. A ConvNet for the 2020s (ConvNeXt). *CVPR*, 2022.
+* K. He, X. Zhang, S. Ren, J. Sun. Deep residual learning for image recognition. *CVPR*, 2016.
+* I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*, §5.4 (bias and variance), §15.2 (transfer learning). MIT Press, 2016.
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §14.2 (fine-tuning). https://d2l.ai
+* S. J. D. Prince. *Understanding Deep Learning*, §9.3.6 (transfer learning). MIT Press, 2023.

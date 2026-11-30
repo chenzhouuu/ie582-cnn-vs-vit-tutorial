@@ -1,0 +1,410 @@
+%% md
+# 0. Setup and Data: CIFAR-10
+
+**IE 582 · CNNs vs Vision Transformers: a hands-on tutorial**
+
+This tutorial builds two image classifiers from scratch, a convolutional neural network (CNN) and a
+Vision Transformer (ViT), trains them on the same data with the same recipe, and then takes them
+apart: what each architecture assumes about images, what those assumptions buy, how to probe them with
+controlled experiments, and how far we can trust the pictures we draw to "explain" a prediction.
+
+| Notebook | Topic |
+|---|---|
+| **00** | Setup and data (this notebook) |
+| 01 | Convolutions and a small CNN |
+| 02 | Attention and the Transformer block |
+| 03 | The Vision Transformer |
+| 04 | Training both models (optimizer, schedule, regularization, Mixup/CutMix) |
+| 05 | Inductive bias: translation, shuffling, positional embeddings, patch size, locality |
+| 06 | Interpretability: Grad-CAM, attention rollout, sanity checks, CKA |
+| 07 | Error analysis, calibration, robustness and the frequency view |
+| 08 | Data scale and pre-training |
+
+**How the notebooks fit together.** Code cells that start with `#@save` are collected into the file
+`ie582_tutorial.py` (the convention used by *Dive into Deep Learning*, d2l.ai). Every notebook first
+defines things in the open, with explanation, and later notebooks simply `import` them. Nothing in
+the tutorial imports a ready-made model, except the pre-trained networks in Notebook 08.
+
+**Running.** Run the setup cell below first. On Google Colab, choose *Runtime → Change runtime type →
+GPU*. Set `QUICK = True` for a fast demonstration (a small subset of the data and two epochs per
+training run); the saved outputs in this notebook come from the full setting on one NVIDIA RTX A6000.
+
+%% md
+## 0.1 Imports and reproducibility
+
+Deep-learning results depend on random numbers in many places: weight initialization, the order of
+mini-batches, random data augmentation, dropout. Fixing the *seed* of every random number generator
+makes a run repeatable on the same hardware and software. Bit-for-bit reproducibility across GPUs is
+not guaranteed (some CUDA kernels are non-deterministic), so we also record the environment.
+
+%% code
+#@save
+import copy
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import platform
+import random
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import torchvision
+from torch import nn
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets, transforms
+
+%% code
+#@save
+def set_seed(seed: int = 42, deterministic: bool = False) -> None:
+    """Seed Python, NumPy and PyTorch (CPU and all GPUs)."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    if deterministic:  # slower, but repeatable on the same GPU and software
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def get_device() -> torch.device:
+    """The first GPU if one is available, otherwise the CPU."""
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def environment_info() -> Dict[str, object]:
+    """Software and hardware versions, recorded next to every result."""
+    info = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "torch": torch.__version__,
+        "torchvision": torchvision.__version__,
+        "numpy": np.__version__,
+        "cuda": torch.version.cuda,
+        "device": str(get_device()),
+    }
+    if torch.cuda.is_available():
+        info["gpu"] = torch.cuda.get_device_name(0)
+    return info
+
+%% code
+set_seed(42)
+device = get_device()
+for k, v in environment_info().items():
+    print(f"{k:12s} {v}")
+
+%% md
+## 0.2 The CIFAR-10 dataset
+
+CIFAR-10 (Krizhevsky, 2009) contains 60,000 colour images of size $32 \times 32$ in ten classes,
+6,000 per class: 50,000 for training and 10,000 for testing. The images are tiny, which makes the
+dataset ideal for teaching: a full training run takes minutes, yet the task is far from trivial
+(humans reach roughly 94% accuracy; a small CNN reaches about 90%).
+
+Each image is a tensor $\mathbf{X} \in [0,1]^{3 \times 32 \times 32}$: three colour channels (red,
+green, blue), 32 rows and 32 columns. PyTorch stores a mini-batch as `[batch, channels, height, width]`.
+
+We keep pixels in $[0, 1]$ everywhere in the data pipeline. Standardization (subtracting the
+per-channel mean and dividing by the standard deviation) happens *inside* each model, as its first
+layer. This matters later: when we shift an image and fill the empty columns with black, "black"
+then really means pixel value 0.
+
+%% code
+#@save
+DATA_ROOT = Path("data")
+CIFAR10_CLASSES = ("airplane", "automobile", "bird", "cat", "deer",
+                   "dog", "frog", "horse", "ship", "truck")
+CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
+CIFAR10_STD = (0.2470, 0.2435, 0.2616)
+
+
+def load_cifar10(train: bool, transform: Optional[Callable] = None) -> datasets.CIFAR10:
+    """The official CIFAR-10 training (50k) or test (10k) set; downloads once (~170 MB)."""
+    return datasets.CIFAR10(DATA_ROOT, train=train, download=True,
+                            transform=transform or transforms.ToTensor())
+
+%% code
+train_raw = load_cifar10(train=True)
+test_raw = load_cifar10(train=False)
+x, y = train_raw[0]
+print("training images:", len(train_raw), "| test images:", len(test_raw))
+print("one image:", tuple(x.shape), x.dtype, f"range [{x.min():.2f}, {x.max():.2f}]",
+      "| label:", y, CIFAR10_CLASSES[y])
+
+%% code
+#@save
+def show_images(images: Sequence[torch.Tensor], titles: Optional[Sequence[str]] = None,
+                ncols: int = 8, scale: float = 1.5, cmap: Optional[str] = None) -> plt.Figure:
+    """Plot [3,H,W] (or [H,W]) tensors in a grid with optional titles."""
+    n = len(images)
+    nrows = (n + ncols - 1) // ncols
+    fig, axes = plt.subplots(nrows, ncols, figsize=(scale * ncols, scale * nrows * 1.1),
+                             squeeze=False)
+    for ax in axes.flat:
+        ax.axis("off")
+    for i, img in enumerate(images):
+        img = img.detach().cpu()
+        arr = img.permute(1, 2, 0).clamp(0, 1).numpy() if img.dim() == 3 else img.numpy()
+        axes.flat[i].imshow(arr, cmap=cmap, interpolation="nearest")
+        if titles is not None:
+            axes.flat[i].set_title(titles[i], fontsize=8)
+    fig.tight_layout()
+    return fig
+
+%% code
+# Four examples from every class.
+per_class = {c: [] for c in range(10)}
+for img, label in train_raw:
+    if len(per_class[label]) < 4:
+        per_class[label].append(img)
+    if all(len(v) == 4 for v in per_class.values()):
+        break
+imgs = [per_class[c][i] for i in range(4) for c in range(10)]
+show_images(imgs, [CIFAR10_CLASSES[c] for _ in range(4) for c in range(10)], ncols=10);
+
+%% md
+Notice how little information a $32 \times 32$ image carries: a "bird" may be a few dozen pixels,
+the background often dominates, and several classes (cat/dog, automobile/truck, deer/horse) share
+shapes and colours. Keep these examples in mind when we analyse errors in Notebook 07.
+
+The classes are balanced, and the per-channel statistics below are the `CIFAR10_MEAN` and
+`CIFAR10_STD` constants we use for standardization.
+
+%% code
+all_train = torch.from_numpy(train_raw.data).float().div(255)          # [50000, 32, 32, 3]
+print("per-channel mean:", all_train.mean(dim=(0, 1, 2)).numpy().round(4))
+print("per-channel std: ", all_train.std(dim=(0, 1, 2)).numpy().round(4))
+counts = np.bincount(train_raw.targets, minlength=10)
+print("images per class:", dict(zip(CIFAR10_CLASSES, counts.tolist())))
+
+%% md
+## 0.3 Training, validation and test splits
+
+A model has *parameters* (weights, learned by gradient descent) and *hyperparameters* (architecture,
+learning rate, number of epochs, ...), chosen by us. Choosing hyperparameters by looking at the test
+accuracy turns the test set into training data for the human in the loop, and the reported number
+becomes optimistic. The standard discipline (Goodfellow et al., 2016, §5.3) is:
+
+* **training set**: fit parameters;
+* **validation set**: compare models, tune hyperparameters, decide when to stop;
+* **test set**: report once, after every decision has been made.
+
+CIFAR-10 has no official validation split, so we hold out 5,000 of the 50,000 training images, with a
+fixed random permutation so that every experiment in the tutorial uses *exactly* the same split.
+We print a short hash of the validation indices; equal hashes mean equal splits.
+
+%% code
+#@save
+N_TRAIN, N_VAL = 45_000, 5_000
+
+
+def split_indices(split_seed: int = 2026) -> Tuple[List[int], List[int]]:
+    """A fixed 45k/5k partition of the 50k official training images."""
+    perm = torch.randperm(50_000, generator=torch.Generator().manual_seed(split_seed)).tolist()
+    return perm[:N_TRAIN], perm[N_TRAIN:]
+
+
+def split_fingerprint(split_seed: int = 2026) -> str:
+    """Short hash of the validation indices (identical hash <=> identical split)."""
+    return hashlib.sha256(str(split_indices(split_seed)[1]).encode()).hexdigest()[:12]
+
+%% code
+train_ids, val_ids = split_indices()
+print(len(train_ids), "train /", len(val_ids), "validation | fingerprint:", split_fingerprint())
+val_counts = np.bincount([train_raw.targets[i] for i in val_ids], minlength=10)
+print("validation images per class:", val_counts.tolist())
+
+%% md
+The random split is not perfectly stratified, but every class has close to 500 validation images,
+which is good enough here.
+
+## 0.4 Data augmentation
+
+*Data augmentation* creates new training examples by applying label-preserving transformations to
+existing ones. It encodes prior knowledge about the task: a horizontally mirrored cat is still a
+cat; a cat moved a few pixels is still a cat. We use the standard CIFAR recipe (He et al., 2016):
+
+1. **RandomCrop(32, padding=4)**: pad the image with 4 black pixels on each side ($40 \times 40$) and
+   crop a random $32 \times 32$ window. The content moves by up to $\pm 4$ pixels in each direction.
+2. **RandomHorizontalFlip**: mirror left-right with probability 0.5.
+
+Augmentation is applied only to training images and is re-sampled every time an image is loaded, so
+the model rarely sees exactly the same input twice. Validation and test images are never augmented.
+
+%% code
+#@save
+AUGMENTATIONS = ("crop-flip", "flip", "none")
+
+
+def build_transform(augment: str = "none") -> transforms.Compose:
+    """'crop-flip' = RandomCrop(32, padding=4, black fill) + horizontal flip; 'none' = ToTensor."""
+    if augment not in AUGMENTATIONS:
+        raise ValueError(f"augment must be one of {AUGMENTATIONS}")
+    steps: list = []
+    if augment == "crop-flip":
+        steps.append(transforms.RandomCrop(32, padding=4, fill=0))
+    if augment in ("crop-flip", "flip"):
+        steps.append(transforms.RandomHorizontalFlip())
+    steps.append(transforms.ToTensor())
+    return transforms.Compose(steps)
+
+%% code
+aug_ds = load_cifar10(train=True, transform=build_transform("crop-flip"))
+torch.manual_seed(0)
+idx = [train_ids[i] for i in range(4)]
+rows = []
+for i in idx:
+    rows.append(train_raw[i][0])                       # original
+    rows.extend(aug_ds[i][0] for _ in range(7))        # seven random augmentations
+show_images(rows, (["original"] + [f"aug {k}" for k in range(1, 8)]) * 4, ncols=8);
+
+%% md
+Look at the black bands along some borders: they come from the zero padding. Each augmented image is
+a slightly translated (and sometimes mirrored) copy of the original. We will remember this when we
+test how the trained models react to translations in Notebook 05: both models have already seen
+small shifts during training.
+
+## 0.5 Data loaders
+
+A `DataLoader` groups samples into mini-batches, shuffles the training data each epoch, and loads
+batches in background worker processes. We build three training-time loaders:
+
+| Loader | Images | Augmentation | Order | Used for |
+|---|---|---|---|---|
+| `train` | 45k training | yes | shuffled | gradient descent |
+| `train_clean` | the same 45k | no | fixed | measuring training accuracy on clean images |
+| `val` | 5k validation | no | fixed | model selection |
+
+`make_eval_loader("val" | "test")` returns a fixed-order loader, so the $i$-th image always has the
+same position; later notebooks use that position as a per-image random seed.
+
+%% code
+#@save
+def _seed_worker(worker_id: int) -> None:
+    seed = torch.initial_seed() % 2 ** 32
+    np.random.seed(seed)
+    random.seed(seed)
+
+
+def _loader(ds, batch_size: int, shuffle: bool, seed: int = 0, workers: int = 2) -> DataLoader:
+    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
+                      pin_memory=torch.cuda.is_available(), worker_init_fn=_seed_worker,
+                      generator=torch.Generator().manual_seed(seed),
+                      persistent_workers=workers > 0)
+
+
+def make_loaders(batch_size: int = 128, augment: str = "crop-flip", subset: int = 0,
+                 seed: int = 42, workers: int = 2) -> Dict[str, DataLoader]:
+    """'train' (augmented, shuffled), 'train_clean' and 'val' (no augmentation, fixed order).
+
+    ``subset`` keeps only the first ``subset`` training images (validation is always 5,000).
+    """
+    train_ids, val_ids = split_indices()
+    if subset:
+        train_ids = train_ids[:subset]
+    aug = load_cifar10(True, build_transform(augment))
+    clean = load_cifar10(True, build_transform("none"))
+    return {
+        "train": _loader(Subset(aug, train_ids), batch_size, True, seed, workers),
+        "train_clean": _loader(Subset(clean, train_ids), batch_size, False, workers=workers),
+        "val": _loader(Subset(clean, val_ids), batch_size, False, workers=workers),
+    }
+
+
+def make_eval_loader(split: str, batch_size: int = 256, max_samples: int = 0,
+                     workers: int = 2) -> DataLoader:
+    """Fixed-order, unaugmented loader for 'val' (development) or 'test' (final reporting)."""
+    if split == "test":
+        ds, ids = load_cifar10(False, build_transform("none")), list(range(10_000))
+    elif split == "val":
+        ds, ids = load_cifar10(True, build_transform("none")), split_indices()[1]
+    else:
+        raise ValueError("split must be 'val' or 'test'")
+    if max_samples:
+        ids = ids[:max_samples]
+    return _loader(Subset(ds, ids), batch_size, False, workers=workers)
+
+%% code
+loaders = make_loaders(batch_size=128)
+xb, yb = next(iter(loaders["train"]))
+print({k: len(v.dataset) for k, v in loaders.items()})
+print("batches per epoch:", len(loaders["train"]), "| batch:", tuple(xb.shape), tuple(yb.shape))
+
+%% md
+How fast is the input pipeline? If loading one epoch takes longer than the GPU needs to process it,
+the GPU idles. On a modern GPU our small models are fast enough that data loading can become the
+bottleneck; more `workers` help on machines with many CPU cores.
+
+%% code
+t0 = time.perf_counter()
+n = sum(xb.size(0) for xb, _ in loaders["train"])
+print(f"one pass over {n} augmented images: {time.perf_counter() - t0:.1f} s")
+
+%% md
+## 0.6 Standardization inside the model
+
+Gradient-based training behaves better when inputs are centred and have comparable scales across
+channels. We therefore start both models with a fixed (non-trainable) layer that computes
+$(x_c - \mu_c)/\sigma_c$ per channel $c$. Registering $\mu$ and $\sigma$ as *buffers* means they move
+to the GPU with the model and are saved in checkpoints, but the optimizer never changes them.
+
+%% code
+#@save
+class Normalize(nn.Module):
+    """Per-channel (x - mean) / std with fixed statistics; the first layer of every model."""
+
+    def __init__(self, mean: Sequence[float] = CIFAR10_MEAN, std: Sequence[float] = CIFAR10_STD):
+        super().__init__()
+        self.register_buffer("mean", torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor(std).view(1, 3, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x - self.mean) / self.std
+
+%% code
+norm = Normalize()
+z = norm(xb)
+print("after standardization: mean per channel", z.mean(dim=(0, 2, 3)).numpy().round(3),
+      "| std per channel", z.std(dim=(0, 2, 3)).numpy().round(3))
+print("trainable parameters:", sum(p.numel() for p in norm.parameters()),
+      "| buffers:", [n for n, _ in norm.named_buffers()])
+
+%% code
+xc, _ = next(iter(loaders["val"]))
+zc = norm(xc)
+print("unaugmented validation batch: mean", zc.mean(dim=(0, 2, 3)).numpy().round(3),
+      "| std", zc.std(dim=(0, 2, 3)).numpy().round(3))
+
+%% md
+On the augmented training batch the mean is clearly negative and the standard deviation above 1.
+The black padding pixels are the reason: a pixel value of 0 becomes $-\mu_c/\sigma_c \approx -2$
+after standardization, far from the bulk of the data. On unaugmented images the statistics are close
+to 0 and 1, as intended. (The mean and standard deviation were computed on the full 50k set, so a
+single batch is not expected to match them exactly.)
+
+## Summary
+
+* CIFAR-10: 50k training + 10k test images, $3 \times 32 \times 32$, ten balanced classes.
+* We hold out a fixed 5k validation split and touch the test set only for final numbers.
+* Training uses random-crop (±4 px, black fill) and horizontal-flip augmentation.
+* Pixels stay in $[0,1]$; each model standardizes its own input.
+
+## References
+
+* A. Krizhevsky. *Learning Multiple Layers of Features from Tiny Images*. Tech. report, 2009.
+* I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*. MIT Press, 2016, §5.3 (validation sets), §7.4 (dataset augmentation).
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §4.2 (image classification datasets), §14.1 (image augmentation). https://d2l.ai
+* K. He, X. Zhang, S. Ren, J. Sun. Deep residual learning for image recognition. *CVPR*, 2016 (the CIFAR augmentation recipe).

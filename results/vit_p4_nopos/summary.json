@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_nopos",
+  "parameters": 1200010,
+  "final_val_acc": 0.703000009059906,
+  "best_val_acc": 0.703000009059906,
+  "train_minutes": 2.3038797445750485,
+  "peak_gpu_mb": 456.30712890625,
+  "device": "NVIDIA RTX A6000"
+}

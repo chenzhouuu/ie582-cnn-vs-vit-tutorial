@@ -1,0 +1,9 @@
+{
+  "name": "resnet18_ft",
+  "parameters": 11181642,
+  "final_val_acc": 0.949400007724762,
+  "best_val_acc": 0.949400007724762,
+  "train_minutes": 0.8667004548207236,
+  "peak_gpu_mb": 1865.5712890625,
+  "device": "NVIDIA RTX A6000"
+}

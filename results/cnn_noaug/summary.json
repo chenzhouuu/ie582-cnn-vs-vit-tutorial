@@ -1,0 +1,9 @@
+{
+  "name": "cnn_noaug",
+  "parameters": 1148874,
+  "final_val_acc": 0.8813999891281128,
+  "best_val_acc": 0.8841999769210815,
+  "train_minutes": 1.3471465549315327,
+  "peak_gpu_mb": 332.86474609375,
+  "device": "NVIDIA RTX A6000"
+}

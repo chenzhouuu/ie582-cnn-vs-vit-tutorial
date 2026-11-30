@@ -1,0 +1,9 @@
+{
+  "name": "cnn_cutmix",
+  "parameters": 1148874,
+  "final_val_acc": 0.8971999883651733,
+  "best_val_acc": 0.8980000019073486,
+  "train_minutes": 1.727285863730746,
+  "peak_gpu_mb": 360.94482421875,
+  "device": "NVIDIA RTX A6000"
+}

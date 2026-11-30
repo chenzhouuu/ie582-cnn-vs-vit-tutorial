@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_n5000",
+  "parameters": 1212490,
+  "final_val_acc": 0.5281999707221985,
+  "best_val_acc": 0.5281999707221985,
+  "train_minutes": 0.2734540956560522,
+  "peak_gpu_mb": 474.43017578125,
+  "device": "NVIDIA RTX A6000"
+}

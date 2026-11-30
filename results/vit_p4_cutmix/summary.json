@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_cutmix",
+  "parameters": 1212490,
+  "final_val_acc": 0.7368000149726868,
+  "best_val_acc": 0.7368000149726868,
+  "train_minutes": 2.3292841957804438,
+  "peak_gpu_mb": 510.7734375,
+  "device": "NVIDIA RTX A6000"
+}

@@ -1,0 +1,9 @@
+{
+  "name": "vit_p2",
+  "parameters": 1242442,
+  "final_val_acc": 0.767799973487854,
+  "best_val_acc": 0.767799973487854,
+  "train_minutes": 10.209437936722923,
+  "peak_gpu_mb": 2323.6142578125,
+  "device": "NVIDIA RTX A6000"
+}

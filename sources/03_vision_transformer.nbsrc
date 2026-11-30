@@ -1,0 +1,407 @@
+%% md
+# 3. The Vision Transformer
+
+Dosovitskiy et al. (2021) asked a simple question: what if we apply a standard Transformer to images
+with as few image-specific changes as possible? Their answer, the **Vision Transformer (ViT)**, cuts
+the image into a grid of patches, treats each patch as a token, and lets a stack of Transformer blocks
+(Notebook 02) do the rest. This notebook builds a small ViT for $32\times32$ images and studies how
+its one important image-specific hyperparameter, the patch size, controls cost.
+
+**Outline.** 3.1 Images as sequences of patches · 3.2 Patch embedding = a strided convolution ·
+3.3 Class token and positional embedding · 3.4 The SmallViT · 3.5 Parameters · 3.6 Computation vs
+patch size · 3.7 A ViT without positional embeddings sees a set · 3.8 CNN vs ViT at a glance
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+
+%% md
+## 3.1 An image as a sequence of patches
+
+A Transformer consumes a sequence of vectors. Treating every pixel as a token would give
+$32 \cdot 32 = 1024$ tokens and attention matrices with a million entries per head; at ImageNet
+resolution ($224^2 \approx 50$k pixels) it would be infeasible. ViT instead splits an
+$H \times W$ image into non-overlapping $p \times p$ patches, giving
+
+$$
+N = \frac{H}{p} \cdot \frac{W}{p}
+$$
+
+tokens, each a flattened vector of $3p^2$ pixel values. The original ViT uses $p = 16$ on
+$224 \times 224$ images ($N = 196$), hence the title *An Image Is Worth 16x16 Words*. On CIFAR-10
+we use $p = 4$ ($N = 64$) by default and also try $p = 2$ and $p = 8$.
+
+%% code
+#@save
+def img_to_patches(x: torch.Tensor, p: int) -> torch.Tensor:
+    """[b, c, H, W] -> [b, N, c*p*p], patches in row-major order, each flattened as (c, i, j)."""
+    b, c, h, w = x.shape
+    if h % p or w % p:
+        raise ValueError("patch size must divide the image size")
+    x = x.reshape(b, c, h // p, p, w // p, p)          # [b, c, gh, p, gw, p]
+    x = x.permute(0, 2, 4, 1, 3, 5)                    # [b, gh, gw, c, p, p]
+    return x.reshape(b, (h // p) * (w // p), c * p * p)
+
+%% code
+img = load_cifar10(train=True)[12][0]
+fig, axes = plt.subplots(1, 4, figsize=(13, 3.4))
+axes[0].imshow(img.permute(1, 2, 0))
+axes[0].set_title("image 32x32")
+for ax, p in zip(axes[1:], [2, 4, 8]):
+    patches = img_to_patches(img[None], p)[0]           # [N, 3*p*p]
+    g = 32 // p
+    # Re-assemble with 1-pixel white gaps so the grid is visible.
+    canvas = torch.ones(3, g * (p + 1) - 1, g * (p + 1) - 1)
+    for idx, patch in enumerate(patches):
+        r, c = divmod(idx, g)
+        canvas[:, r * (p + 1):r * (p + 1) + p, c * (p + 1):c * (p + 1) + p] = patch.view(3, p, p)
+    ax.imshow(canvas.permute(1, 2, 0))
+    ax.set_title(f"p = {p}: {g}x{g} = {g * g} tokens of size {3 * p * p}")
+for ax in axes:
+    ax.axis("off")
+fig.tight_layout()
+
+%% md
+## 3.2 Patch embedding is a strided convolution
+
+Each flattened patch $\mathbf{x}_n \in \mathbb{R}^{3p^2}$ is mapped to a $d$-dimensional token by
+one shared linear map, $\mathbf{z}_n = \mathbf{E}\mathbf{x}_n + \mathbf{b}$ with
+$\mathbf{E}\in\mathbb{R}^{d\times 3p^2}$.
+
+**Claim.** This is exactly a `Conv2d(3, d, kernel_size=p, stride=p)` (with no padding, dilation 1).
+
+*Why.* Output channel $o$ of the convolution at grid position $(r, s)$ is
+
+$$
+y_{o,r,s} = b_o + \sum_{c=1}^{3}\sum_{i=0}^{p-1}\sum_{j=0}^{p-1} K_{o,c,i,j}\; x_{c,\,rp+i,\,sp+j}.
+$$
+
+Because the stride equals the kernel size, the windows $\{rp,\dots,rp+p-1\}\times\{sp,\dots,sp+p-1\}$
+tile the image without overlap or gaps, and each window is exactly patch $(r, s)$. The triple sum is
+the dot product of the flattened kernel $K_{o,:,:,:}$ with the flattened patch, so setting
+$\mathbf{E}_{o,:} = \operatorname{vec}(K_{o,:,:,:})$ (same $(c,i,j)$ flattening order) gives
+$y_{o,r,s} = (\mathbf{E}\mathbf{x}_{(r,s)} + \mathbf{b})_o$, with the same weights at every position.
+
+*Assumptions.* $H$ and $W$ are divisible by $p$ (otherwise the convolution silently drops the last
+rows/columns, or padding would create patches that are partly zeros), no padding, dilation 1, one
+group, and the flattening orders of kernel and patch agree. The convolution output `[b, d, H/p, W/p]`
+is then flattened to `[b, N, d]` in row-major order. We verify the claim numerically.
+
+%% code
+torch.manual_seed(0)
+p, d = 4, 192
+x = torch.rand(8, 3, 32, 32)
+conv = nn.Conv2d(3, d, kernel_size=p, stride=p)
+linear = nn.Linear(3 * p * p, d)
+with torch.no_grad():
+    linear.weight.copy_(conv.weight.reshape(d, -1))    # (c, i, j) flattening, as in img_to_patches
+    linear.bias.copy_(conv.bias)
+    tokens_conv = conv(x).flatten(2).transpose(1, 2)   # [b, N, d]
+    tokens_linear = linear(img_to_patches(x, p))       # [b, N, d]
+print("token shapes:", tuple(tokens_conv.shape), tuple(tokens_linear.shape))
+print("max |conv - linear|:", f"{(tokens_conv - tokens_linear).abs().max():.1e}")
+
+%% md
+The two are the same function. The convolution form is faster and is what implementations use.
+Note what this means for inductive bias: *inside* a patch, the embedding is a fully general linear
+map (no locality within the patch); *across* patches, it is weight-shared, like a convolution. The
+only place a ViT is built to treat different locations alike is this first layer.
+
+## 3.3 The class token and the positional embedding
+
+**Class token.** ViT prepends a learned vector $\mathbf{z}_\text{cls}$ to the patch tokens. It has no
+image content of its own; through attention it gathers information from all patches, and after the
+last block its representation is fed to a linear classifier. (Averaging all patch tokens, "global
+average pooling", works about equally well; Notebook 05 compares the two.)
+
+**Positional embedding.** Self-attention is permutation-equivariant (Notebook 02, §2.3). To tell the
+model where each patch came from, ViT adds a learned vector $\mathbf{e}_n$ to token $n$:
+
+$$
+\mathbf{Z}^{(0)} = [\mathbf{z}_\text{cls};\; \mathbf{E}\mathbf{x}_1;\; \dots;\; \mathbf{E}\mathbf{x}_N] + [\mathbf{e}_0; \mathbf{e}_1; \dots; \mathbf{e}_N].
+$$
+
+The embeddings are plain 1-D parameters, one per token index: the model is not told that patch 9 is
+below patch 1 in the image grid and must learn the 2-D layout from data. Dosovitskiy et al. found
+that hand-designed 2-D or relative variants gave no clear improvement over learned 1-D embeddings.
+
+## 3.4 The SmallViT
+
+Our ViT has width $d = 192$, 4 Transformer blocks with 3 heads each (head dimension 64), MLP ratio 2
+and dropout 0.1, about 1.2M parameters at $p = 4$, comparable to the SmallCNN. It is built so that
+later notebooks can switch off the positional embedding, pool by averaging instead of the class
+token, swap the attention module, or replace the patch embedding.
+
+Initialization follows the reference implementation (`timm`): truncated normal with standard
+deviation 0.02 for linear layers and the positional embedding, zeros for biases, and a near-zero
+class token. Small initial weights keep every residual branch close to zero at the start, so each
+block starts near the identity.
+
+%% code
+#@save
+@register_model("vit")
+class SmallViT(nn.Module):
+    """Pre-norm Vision Transformer for small images (about 1.2M parameters at p=4).
+
+    Args:
+        patch_size: side of the square patches (must divide image_size).
+        dim, depth, heads, mlp_ratio, dropout: Transformer width, blocks, heads, MLP expansion.
+        use_pos_embed: add a learned positional embedding (False: the model sees a set of patches).
+        pool: 'cls' (class token) or 'mean' (average of the patch tokens).
+        attn_cls: attention module used in every block (Notebook 05 swaps it).
+    """
+
+    def __init__(self, patch_size: int = 4, dim: int = 192, depth: int = 4, heads: int = 3,
+                 mlp_ratio: float = 2.0, dropout: float = 0.1, num_classes: int = 10,
+                 use_pos_embed: bool = True, pool: str = "cls", image_size: int = 32,
+                 attn_cls: type = MultiHeadSelfAttention):
+        super().__init__()
+        if image_size % patch_size:
+            raise ValueError("patch_size must divide image_size")
+        if pool not in ("cls", "mean"):
+            raise ValueError("pool must be 'cls' or 'mean'")
+        self.patch_size, self.dim, self.pool_type = patch_size, dim, pool
+        self.grid = image_size // patch_size
+        self.num_patches = self.grid ** 2
+        self.num_prefix = 1 if pool == "cls" else 0       # tokens before the patch tokens
+
+        self.normalize = Normalize()
+        self.patch_embed = self.make_patch_embed(patch_size, dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim)) if pool == "cls" else None
+        if use_pos_embed:
+            self.pos_embed = nn.Parameter(torch.zeros(1, self.num_prefix + self.num_patches, dim))
+        else:
+            self.register_parameter("pos_embed", None)
+        self.pos_drop = nn.Dropout(dropout)
+        self.blocks = nn.ModuleList([
+            TransformerBlock(dim, heads, mlp_ratio, dropout, attn_cls) for _ in range(depth)])
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, num_classes)
+        self._init_weights()
+
+    def make_patch_embed(self, patch_size: int, dim: int) -> nn.Module:
+        """p x p convolution with stride p (= shared linear map of flattened patches)."""
+        return nn.Conv2d(3, dim, kernel_size=patch_size, stride=patch_size)
+
+    def _init_weights(self) -> None:
+        if self.cls_token is not None:
+            nn.init.normal_(self.cls_token, std=1e-6)
+        if self.pos_embed is not None:
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+
+    def embed_patches(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw images [b, 3, H, W] -> patch tokens [b, N, dim] in row-major order."""
+        return self.patch_embed(self.normalize(x)).flatten(2).transpose(1, 2)
+
+    def forward_tokens(self, tokens: torch.Tensor, save_attention: bool = False,
+                       return_all: bool = False) -> torch.Tensor:
+        """Patch tokens [b, N, dim] -> logits [b, classes] (or all final tokens if return_all)."""
+        if self.cls_token is not None:
+            tokens = torch.cat([self.cls_token.expand(tokens.size(0), -1, -1), tokens], dim=1)
+        if self.pos_embed is not None:
+            tokens = tokens + self.pos_embed
+        x = self.pos_drop(tokens)
+        for block in self.blocks:
+            x = block(x, save_attention=save_attention)
+        x = self.norm(x)
+        if return_all:
+            return x
+        pooled = x[:, 0] if self.cls_token is not None else x.mean(dim=1)
+        return self.head(pooled)
+
+    def forward(self, x: torch.Tensor, save_attention: bool = False) -> torch.Tensor:
+        return self.forward_tokens(self.embed_patches(x), save_attention=save_attention)
+
+    def final_feature_block(self) -> Tuple[str, nn.Module]:
+        """The last Transformer block (randomized in the sanity check of Notebook 06)."""
+        return f"blocks.{len(self.blocks) - 1}", self.blocks[-1]
+
+%% code
+vit = build_model("vit", patch_size=4)
+x = torch.rand(2, 3, 32, 32)
+trace_shapes(vit, x, ["normalize", "patch_embed", "blocks.0", "blocks.3", "norm", "head"])
+print(f"\nSmallViT (p=4): {count_params(vit):,} parameters")
+
+%% md
+The `patch_embed` output is `[2, 192, 8, 8]` (an $8\times8$ grid of 192-dimensional tokens); the
+blocks operate on `[2, 65, 192]`, i.e. 64 patch tokens plus the class token.
+
+## 3.5 Where are the parameters?
+
+%% code
+def param_table(model: nn.Module) -> Dict[str, int]:
+    groups: Dict[str, int] = {}
+    for name, prm in model.named_parameters():
+        key = name.split(".")[0] if not name.startswith("blocks") else "blocks (all 4)"
+        groups[key] = groups.get(key, 0) + prm.numel()
+    return groups
+
+
+configs = {"p=2": dict(patch_size=2), "p=4": dict(patch_size=4), "p=8": dict(patch_size=8),
+           "p=4, no pos. emb.": dict(patch_size=4, use_pos_embed=False)}
+rows = {name: param_table(build_model("vit", **kw)) for name, kw in configs.items()}
+keys = list(rows["p=4"])
+print(f"{'':20s}" + "".join(f"{k:>16s}" for k in keys) + f"{'total':>12s}")
+for name, r in rows.items():
+    print(f"{name:20s}" + "".join(f"{r.get(k, 0):>16,}" for k in keys) + f"{sum(r.values()):>12,}")
+print(f"\nSmallCNN total: {count_params(build_model('cnn')):,}")
+
+%% md
+Almost all parameters (about 1.19M) are in the four blocks, and they do not depend on the patch size.
+The patch size changes only the patch embedding ($3p^2 d + d$) and the positional embedding
+($(N+1)d$): larger patches mean a bigger embedding matrix but fewer positions. Removing the positional
+embedding removes $65 \times 192 = 12{,}480$ parameters. All ViT variants have 4–8% more parameters
+than the CNN.
+
+## 3.6 Computation and memory versus patch size
+
+Parameter counts barely move with $p$, but computation does: every block processes all $N + 1$
+tokens, and attention is quadratic in $N + 1$. Halving the patch size quadruples $N$, so the linear
+parts (projections, MLPs) cost $4\times$ more and the attention products about $16\times$ more.
+
+| $p$ | tokens $N+1$ | attention matrix per head | entries per image (4 blocks × 3 heads) |
+|---|---|---|---|
+| 8 | 17 | $17 \times 17$ | 3,468 |
+| 4 | 65 | $65 \times 65$ | 50,700 |
+| 2 | 257 | $257 \times 257$ | 792,588 |
+
+We count MACs (weights layers with hooks from Notebook 01, plus the two attention products from
+Notebook 02) and measure forward/backward time and peak memory for a batch of 128 on the GPU.
+
+%% code
+#@save
+def vit_macs(model: SmallViT) -> Dict[str, int]:
+    """Per-image MACs of a SmallViT: weight layers plus attention products."""
+    layer = sum(count_macs(model, torch.rand(1, 3, 32, 32)).values())
+    n = model.num_prefix + model.num_patches
+    attn = len(model.blocks) * 2 * n * n * model.dim
+    return {"weight layers": layer, "attention products": attn, "total": layer + attn}
+
+
+def measure_step(model: nn.Module, batch: int = 128, steps: int = 10) -> Dict[str, float]:
+    """Mean time of a forward+backward pass and peak GPU memory (MB) for one batch."""
+    dev = get_device()
+    model = model.to(dev).train()
+    x = torch.rand(batch, 3, 32, 32, device=dev)
+    y = torch.randint(0, 10, (batch,), device=dev)
+    for _ in range(3):                                   # warm-up (kernel selection, caches)
+        F.cross_entropy(model(x), y).backward()
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    for _ in range(steps):
+        F.cross_entropy(model(x), y).backward()
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    out = {"ms_per_step": 1000 * (time.perf_counter() - t0) / steps}
+    out["peak_mem_mb"] = torch.cuda.max_memory_allocated() / 2 ** 20 if dev.type == "cuda" else float("nan")
+    return out
+
+%% code
+results = {}
+cnn = build_model("cnn")
+results["CNN"] = {"tokens": "-", "MMACs": sum(count_macs(cnn, torch.rand(1, 3, 32, 32)).values()) / 1e6,
+                  "attn %": 0.0, **measure_step(cnn)}
+for p in [8, 4, 2]:
+    m = build_model("vit", patch_size=p)
+    mac = vit_macs(m)
+    results[f"ViT p={p}"] = {"tokens": m.num_patches + 1, "MMACs": mac["total"] / 1e6,
+                             "attn %": 100 * mac["attention products"] / mac["total"],
+                             **measure_step(m)}
+print(f"{'model':10s} {'tokens':>7s} {'M MACs':>9s} {'attn %':>7s} {'ms/step':>9s} {'peak MB':>9s}")
+for name, r in results.items():
+    print(f"{name:10s} {str(r['tokens']):>7s} {r['MMACs']:9.1f} {r['attn %']:7.1f} "
+          f"{r['ms_per_step']:9.1f} {r['peak_mem_mb']:9.0f}")
+
+%% md
+Going from $p = 8$ to $p = 2$ multiplies the computation by roughly 15–20× at an almost identical
+parameter count, and the share of the attention products grows with the number of tokens. Memory
+follows: the attention matrices of every block and head must be kept for the backward pass. At
+$p = 2$ the scores, probabilities and dropout outputs for $128 \times 12$ matrices of size
+$257 \times 257$ alone take more than 1 GB, about half of the peak. Measured time does not track MACs exactly: small matrix multiplications do not
+saturate a large GPU, so the $p = 8$ model is cheaper on paper than it is in practice. Notebook 04
+trains all three and asks whether the extra computation pays off in accuracy.
+
+## 3.7 Without positional embeddings, a ViT sees a set of patches
+
+Combine two facts. Every operation after the patch embedding (attention, MLPs, LayerNorm) is
+permutation-equivariant (Notebook 02, §2.3). And the class token is a fixed, position-free token,
+always at index 0. So if there is **no positional embedding**, permuting the patch tokens permutes
+the patch outputs and leaves the class-token output, and hence the logits, unchanged. The model is
+then a function of the *set* of patch embeddings.
+
+Conditions for exact invariance: the permutation acts on the patch tokens after the embedding (or,
+equivalently, moves whole $p\times p$ patches aligned with the patch grid), the class token stays in
+place, and the model is in eval mode (dropout masks are random per position in train mode). Average
+pooling instead of a class token gives the same conclusion, because the mean is order-independent.
+
+%% code
+torch.manual_seed(0)
+x = torch.rand(4, 3, 32, 32)
+for use_pos in [False, True]:
+    m = build_model("vit", patch_size=4, use_pos_embed=use_pos).eval()
+    with torch.no_grad():
+        # At initialization every block is close to the identity (weights with std 0.02), so the
+        # class token barely depends on the patches at all. Larger random weights make the
+        # untrained model a non-trivial function of its input, which is all this test needs.
+        for mod in m.modules():
+            if isinstance(mod, nn.Linear):
+                mod.weight.normal_(std=0.15)
+        if use_pos:
+            m.pos_embed.normal_(std=1.0)
+        tokens = m.embed_patches(x)
+        perm = torch.randperm(m.num_patches)
+        logits = m.forward_tokens(tokens)
+        diff = (logits - m.forward_tokens(tokens[:, perm])).abs().max() / logits.abs().max()
+    print(f"positional embedding = {use_pos!s:5s}: relative change of the logits after "
+          f"permuting the tokens = {diff:.1e}")
+
+%% md
+Without a positional embedding the change is at floating-point precision: the model cannot tell a
+scrambled image from the original. With one, it can. Whether a *trained* ViT actually relies on that
+information, and how much the answer matters for CIFAR-10, is an experimental question we take up in
+Notebook 05.
+
+## 3.8 CNN versus ViT at a glance
+
+| | SmallCNN | SmallViT ($p=4$) |
+|---|---|---|
+| basic operation | $3\times3$ convolution | self-attention + per-token MLP |
+| locality | built in, every layer | only inside a patch (first layer) |
+| weight sharing across positions | every layer | every layer (tokens share weights) |
+| spatial interactions in layer 1 | $3 \times 3$ pixel neighbourhood | all 64 patches |
+| position information | implicit (grid structure, padding) | learned positional embedding |
+| downsampling | max pooling (32→16→8) | none after the patch embedding (8×8 throughout) |
+| normalization | BatchNorm (batch statistics) | LayerNorm (per token) |
+| regularization inside the model | none | dropout 0.1 |
+| parameters | 1.15M | 1.21M |
+
+The table is the hypothesis of this tutorial in compact form: the CNN builds in locality and a
+spatial hierarchy, the ViT leaves both to be learned. Notebooks 04–08 test what follows from that.
+
+## Summary
+
+* A ViT splits the image into $N = HW/p^2$ patches, embeds each linearly, prepends a class token,
+  adds a learned positional embedding and applies Transformer blocks.
+* The patch embedding is exactly a convolution with kernel size = stride = $p$.
+* The patch size barely changes the parameter count but changes computation and memory by more than
+  an order of magnitude between $p = 8$ and $p = 2$.
+* Without positional embeddings a ViT is invariant to permutations of its patch tokens.
+
+## References
+
+* A. Dosovitskiy et al. An image is worth 16x16 words: Transformers for image recognition at scale. *ICLR*, 2021.
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §11.8 (Transformers for vision). https://d2l.ai
+* S. J. D. Prince. *Understanding Deep Learning*, §12.10 (Transformers for images). MIT Press, 2023.
+* R. Wightman. PyTorch Image Models (timm), 2019. https://github.com/huggingface/pytorch-image-models
+* H. Touvron et al. Training data-efficient image transformers & distillation through attention (DeiT). *ICML*, 2021.

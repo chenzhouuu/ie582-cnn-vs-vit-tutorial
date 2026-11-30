@@ -1,0 +1,9 @@
+{
+  "name": "cnn_mixup",
+  "parameters": 1148874,
+  "final_val_acc": 0.8971999883651733,
+  "best_val_acc": 0.8971999883651733,
+  "train_minutes": 1.731663972286818,
+  "peak_gpu_mb": 352.41455078125,
+  "device": "NVIDIA RTX A6000"
+}

@@ -1,0 +1,955 @@
+%% md
+# 5. Inductive Bias: What the Architectures Assume
+
+An **inductive bias** is any assumption a learner makes beyond the data. The SmallCNN assumes that
+nearby pixels belong together (locality) and that a pattern means the same thing wherever it appears
+(weight sharing, translation equivariance). The SmallViT assumes much less: it shares weights across
+patches, but every patch may attend to every other patch from the first layer on, and where a patch
+sits in the image is something it must learn through a positional embedding.
+
+This notebook turns these statements into measurements on the trained models. We perturb the input
+at test time (translations, shuffled regions), remove or change architectural ingredients and retrain
+(positional embedding, patch size, pooling), look inside the trained ViT (positional embeddings,
+attention distances), measure how far each model actually "looks" (effective receptive fields), and
+finally add locality back into the ViT in two different ways.
+
+**Outline.** 5.1 Perturbation tools · 5.2 Equivariance and invariance on trained models ·
+5.3 Accuracy under translation · 5.4 Shuffling image regions · 5.5 ViT ablations: positional
+embedding, patch size, pooling · 5.6 Without positional embeddings: a set of patches ·
+5.7 What the positional embeddings learn · 5.8 Attention distance (E1) · 5.9 Effective receptive
+fields (E3) · 5.10 Putting locality back into the ViT (E5) · 5.11 All models at a glance
+
+All evaluations in this notebook use the **validation** split. The test set is reserved for the final
+numbers in Notebook 07.
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+sfx = "_quick" if QUICK else ""
+models = load_baselines(quick=QUICK, retrain=RETRAIN)
+val_loader = make_eval_loader("val")
+val_images, val_labels = next(iter(make_eval_loader("val", batch_size=500, max_samples=500)))
+print("validation images:", len(val_loader.dataset), "| analysis batch:", tuple(val_images.shape))
+
+%% md
+## 5.1 Perturbation tools
+
+Two test-time perturbations probe spatial assumptions. Both operate on raw pixels in $[0, 1]$ (the
+models standardize their own input), so "fill with black" really means pixel value 0.
+
+**Translation.** `translate_right(x, s)` moves the image $s$ pixels to the right. The $s$ columns
+pushed past the right edge are lost, and $s$ black columns appear on the left. There is no resizing
+and no cropping beyond that. For comparison, a **circular** shift (`torch.roll`) moves the image by
+the same amount but wraps the lost columns around to the left edge: no content is lost, only a
+seam appears.
+
+**Region shuffling.** `shuffle_regions(x, swaps, grid=4)` cuts the $32\times32$ image into a
+$4\times4$ grid of $8\times8$ regions and exchanges `swaps` disjoint pairs of regions. Each region is
+moved at most once, so `swaps = 8` displaces all 16 regions. The pairs are drawn from a random order
+that depends only on a seed and the image's position in the split, so:
+
+* the perturbation of an image does not depend on the batch it happens to be in;
+* the perturbations are **nested**: the 2 pairs swapped at strength 2 are the first 2 of the 4 pairs
+  swapped at strength 4, and so on. Accuracy differences between strengths then come from the
+  additional swaps, not from a fresh random draw.
+
+`accuracy_under(model, loader, fn)` evaluates a model on a fixed-order loader with `fn(images,
+indices)` applied to every batch.
+
+%% code
+#@save
+def translate_right(images: torch.Tensor, pixels: int, fill: float = 0.0) -> torch.Tensor:
+    """Shift [..., H, W] images right by `pixels`; vacated columns get `fill` (0.0 = black).
+    No resizing; the columns pushed past the right edge are dropped."""
+    width = images.shape[-1]
+    if not 0 <= pixels <= width:
+        raise ValueError(f"shift must be in [0, {width}]")
+    out = torch.full_like(images, fill)
+    out[..., pixels:] = images[..., :width - pixels]
+    return out
+
+
+def swap_permutation(swaps: int, seed: int, index: int, grid: int = 4) -> torch.Tensor:
+    """Region permutation for one image: `swaps` disjoint pair swaps among grid*grid regions.
+
+    perm[r] is the source region for destination r. The random order depends only on
+    (seed, index), so stronger perturbations extend weaker ones (nested)."""
+    n = grid * grid
+    if not 0 <= 2 * swaps <= n:
+        raise ValueError(f"swaps must be in [0, {n // 2}]")
+    gen = torch.Generator().manual_seed(seed * 1_000_003 + index)
+    order = torch.randperm(n, generator=gen)
+    perm = torch.arange(n)
+    for j in range(swaps):
+        a, b = order[2 * j].item(), order[2 * j + 1].item()
+        perm[a], perm[b] = b, a
+    return perm
+
+
+def shuffle_regions(images: torch.Tensor, swaps: int, seed: int = 123,
+                    indices: Optional[torch.Tensor] = None, grid: int = 4) -> torch.Tensor:
+    """Cut [b, c, H, W] images into grid x grid regions and apply `swaps` disjoint pairwise
+    swaps per image. `indices` are the images' positions in their split (per-image seeds)."""
+    b, c, h, w = images.shape
+    if h % grid or w % grid:
+        raise ValueError("image size must be divisible by grid")
+    rh, rw = h // grid, w // grid
+    if indices is None:
+        indices = torch.arange(b)
+    perms = torch.stack([swap_permutation(swaps, seed, int(i), grid) for i in indices])
+    regions = images.reshape(b, c, grid, rh, grid, rw).permute(0, 2, 4, 1, 3, 5)
+    regions = regions.reshape(b, grid * grid, c, rh, rw)
+    shuffled = regions[torch.arange(b)[:, None], perms.to(images.device)]
+    return shuffled.reshape(b, grid, grid, c, rh, rw).permute(0, 3, 1, 4, 2, 5).reshape(b, c, h, w)
+
+
+@torch.no_grad()
+def predict_under(model: nn.Module, loader: DataLoader,
+                  fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+                  ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Logits and labels (CPU) in eval mode, with fn(images, indices) applied to each batch."""
+    dev = next(model.parameters()).device
+    model.eval()
+    logits, labels, offset = [], [], 0
+    for x, y in loader:
+        idx = torch.arange(offset, offset + x.size(0))
+        offset += x.size(0)
+        if fn is not None:
+            x = fn(x, idx)
+        logits.append(model(x.to(dev, non_blocking=True)).float().cpu())
+        labels.append(y)
+    return torch.cat(logits), torch.cat(labels)
+
+
+def accuracy_under(model: nn.Module, loader: DataLoader,
+                   fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None) -> float:
+    """Accuracy in eval mode with fn(images, indices) applied to every batch."""
+    logits, labels = predict_under(model, loader, fn)
+    return (logits.argmax(-1) == labels).float().mean().item()
+
+%% code
+x8 = val_images[:4]
+rows = []
+for s in [0, 2, 4, 8]:
+    rows += [translate_right(x8, s)[i] for i in range(4)]
+for s in [2, 4, 8]:
+    rows += [torch.roll(x8, s, dims=-1)[i] for i in range(4)]
+for k in [2, 4, 8]:
+    rows += [shuffle_regions(x8, k, indices=torch.arange(4))[i] for i in range(4)]
+titles = ([f"shift {s}" for s in [0, 2, 4, 8] for _ in range(4)]
+          + [f"roll {s}" for s in [2, 4, 8] for _ in range(4)]
+          + [f"{k} swaps" for k in [2, 4, 8] for _ in range(4)])
+show_images(rows, titles, ncols=8, scale=1.5);
+
+%% md
+## 5.2 Equivariance and invariance, measured on the trained models
+
+Recall the two properties (Notebook 01, §1.6). A feature map $f$ is **translation-equivariant** if
+$f(T_s\mathbf{x}) = T_{s'} f(\mathbf{x})$, where the output shift $s'$ is the input shift divided by
+the total stride (the *jump*) of the feature map. A classifier $h$ is **translation-invariant** if
+$h(T_s\mathbf{x}) = h(\mathbf{x})$. Equivariant features followed by global pooling give an
+invariant classifier, but only as far as the features are really equivariant.
+
+For both trained models we compare the final feature grid of a shifted image, $f(T_s\mathbf{x})$, with
+two references:
+
+* the **shifted** features of the original image, $T_{s/J} f(\mathbf{x})$ (what a perfectly equivariant
+  network would produce). The jump is $J = 4$ for both: the CNN pools twice by 2, and the ViT's
+  $8\times8$ token grid has one token per 4 pixels. For shifts that are not multiples of 4 the
+  feature grid would have to move by a fraction of a cell, which a grid cannot do; we use linear
+  interpolation between neighbouring columns as the reference.
+* the **unshifted** features $f(\mathbf{x})$ (what a network whose features ignored the shift would
+  produce).
+
+We report the relative error $\|a - b\|/\|b\|$, computed only on the columns that have a counterpart
+in the reference. For the ViT the "feature grid" is the $8\times8$ grid of patch tokens after the last
+block. Small errors against the shifted reference mean equivariant features.
+
+%% code
+#@save
+def vit_token_grid(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Patch tokens after the final LayerNorm of a SmallViT, as a grid [b, dim, g, g]."""
+    tokens = model.forward_tokens(model.embed_patches(x), return_all=True)[:, model.num_prefix:]
+    b, n, d = tokens.shape
+    return tokens.transpose(1, 2).reshape(b, d, model.grid, model.grid)
+
+
+@torch.no_grad()
+def equivariance_errors(feature_fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor,
+                        shifts: Sequence[int], jump: int) -> Dict[str, List[float]]:
+    """Relative error of f(shift(x)) against the shifted and the unshifted f(x).
+
+    Fractional grid shifts s/jump use linear interpolation between feature columns."""
+    f0 = feature_fn(x)
+    g = f0.shape[-1]
+    out = {"vs shifted features": [], "vs unshifted features": []}
+    rel = lambda a, b: ((a - b).norm() / b.norm()).item()
+    for s in shifts:
+        fs = feature_fn(translate_right(x, s))
+        t = s / jump
+        k, a = int(math.floor(t)), t - math.floor(t)
+        cols = torch.arange(k + 1, g)
+        expected = (1 - a) * f0[..., cols - k] + a * f0[..., cols - k - 1]
+        out["vs shifted features"].append(rel(fs[..., cols], expected))
+        out["vs unshifted features"].append(rel(fs[..., cols], f0[..., cols]))
+    return out
+
+%% code
+shifts = list(range(9))
+x_eq = val_images[:200].to(device)
+feature_fns = {
+    "CNN (block3, 8x8)": lambda x: models["cnn"].eval().forward_features(x),
+    "ViT p=4 (tokens, 8x8)": lambda x: vit_token_grid(models["vit_p4"].eval(), x),
+}
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.4), sharey=True)
+for ax, (name, fn) in zip(axes, feature_fns.items()):
+    errs = equivariance_errors(fn, x_eq, shifts, jump=4)
+    for label, values in errs.items():
+        ax.plot(shifts, values, "o-", label=label)
+    ax.set(title=name, xlabel="right shift (pixels)", ylabel="relative error")
+    for s in (4, 8):
+        ax.axvline(s, color="gray", lw=0.6, ls=":")
+    ax.legend(fontsize=8)
+fig.tight_layout()
+
+%% md
+How to read the plot: where the blue curve ("vs shifted features") lies below the orange one, the
+features moved with the input, i.e. they behave equivariantly; where the two meet, the features
+changed in a way that neither reference describes. The dotted lines mark shifts of 4 and 8 pixels,
+which move both feature grids by exactly one and two cells.
+
+* **CNN.** From 2 pixels on, the shifted reference fits clearly better than the unshifted one (relative
+  error 0.27–0.39 versus 0.35–0.69), and the gap widens with the shift: the block-3 features move with
+  the content. There is only a small dip at 4 pixels (0.27, against 0.30 at 3 and 0.34 at 5).
+* **ViT.** A 1-pixel shift already changes the token grid by 43% (CNN: 24%), because it changes the
+  pixel content of *every* patch. The shifted reference fits much better only at the grid-aligned
+  shift of 4 pixels (error 0.27, against 0.46 at 3 and 0.53 at 5), and again somewhat at 8 (0.47). At
+  those shifts each patch receives exactly the pixels its left neighbour had before, so the token
+  embeddings are moved copies of the original ones; in between, the patches cut the objects
+  differently and the tokens are new.
+
+Even at 4 and 8 pixels the error is far from zero. The black columns on the left are new content, the
+ViT's positional embedding tells each token where it is (so a moved token is not the same token), and
+the CNN's zero padding tells border units that they are at the border.
+
+**From features to predictions.** Next we measure how often the *predicted class* stays the same when
+the input is shifted, over the full validation set.
+
+%% code
+pred0 = {n: predict_under(m, val_loader)[0].argmax(-1) for n, m in models.items()}
+agree = {n: [] for n in models}
+for s in shifts:
+    for n, m in models.items():
+        p = predict_under(m, val_loader, lambda x, i, s=s: translate_right(x, s))[0].argmax(-1)
+        agree[n].append((p == pred0[n]).float().mean().item())
+pd.DataFrame(agree, index=pd.Index(shifts, name="shift (px)")).T.round(3)
+
+%% md
+The table gives the fraction of validation images whose predicted class is unchanged by the shift.
+Neither classifier is exactly invariant. A 1-pixel shift already changes 4.9% of the CNN's predictions
+and 11.6% of the ViT's; at 8 pixels the numbers are 9.5% and 21.2%. The CNN's agreement stays
+around 95% up to 4 pixels and declines slowly after that. The ViT's agreement is not monotone: it
+*recovers* at 4 pixels (90.7%, against 85.7% at 2 and 83.0% at 5), the same grid alignment seen in
+the features. Both models were trained with random crops that shift the content by up to
+$\pm 4$ pixels (Notebook 00), so shifts up to 4 pixels are part of their training distribution and
+larger ones are not; for both, agreement drops faster beyond 4 pixels.
+
+## 5.3 Accuracy under translation
+
+Now the headline experiment: accuracy as a function of the shift, for zero-filled shifts and for
+circular shifts. The difference between the two separates two effects. A zero-filled shift both
+*moves* the content and *destroys* the columns pushed out on the right (and adds black on the left).
+A circular shift only moves it (plus a seam at the wrap point).
+
+%% code
+acc_shift = {}
+for n, m in models.items():
+    acc_shift[(n, "zero fill")] = [accuracy_under(m, val_loader, lambda x, i, s=s: translate_right(x, s))
+                                   for s in shifts]
+    acc_shift[(n, "circular")] = [accuracy_under(m, val_loader, lambda x, i, s=s: torch.roll(x, s, dims=-1))
+                                  for s in shifts]
+fig, ax = plt.subplots(figsize=(7, 3.8))
+for i, n in enumerate(models):
+    ax.plot(shifts, acc_shift[(n, "zero fill")], "o-", color=f"C{i}", label=f"{n}, zero fill")
+    ax.plot(shifts, acc_shift[(n, "circular")], "s--", color=f"C{i}", alpha=0.7, label=f"{n}, circular")
+for s in (4, 8):
+    ax.axvline(s, color="gray", lw=0.6, ls=":")
+ax.set(xlabel="right shift (pixels)", ylabel="validation accuracy", title="Accuracy under translation")
+ax.legend(fontsize=8)
+fig.tight_layout()
+pd.DataFrame({f"{n} / {k}": v for (n, k), v in acc_shift.items()},
+             index=pd.Index(shifts, name="shift (px)")).T.round(4)
+
+%% md
+What the plot shows:
+
+1. **The ViT is more sensitive, in absolute and relative terms.** With zero fill, the CNN keeps its
+   accuracy up to 5 pixels (90.1% → 89.6%) and loses 3.4 points at 8 pixels (86.6%). The ViT loses
+   1.4 points by 4 pixels (79.7% → 78.3%) and 8.0 points at 8 pixels (71.7%). Both curves bend
+   downward after 4 pixels, the limit of the random-crop augmentation.
+2. **Zero fill versus circular.** For the CNN the circular shift is *worse* than the zero-filled one
+   at every shift (84.8% versus 86.6% at 8 pixels), although it loses no content. A plausible
+   explanation is the training distribution: random crops pad with black, so a black band at the
+   border is familiar to the model, while a wrapped-around strip of the opposite side of the image,
+   with a sharp seam, is not. For the ViT the two curves stay within one point of each other up to
+   5 pixels; beyond that, the
+   circular shift is better (74.4% versus 71.7% at 8), so at large shifts the lost content matters
+   more to the ViT than the seam.
+3. **Multiples of 4.** In accuracy there is no visible bump at 4 or 8 pixels for either model. The
+   grid alignment that is clear in the ViT's features and in its prediction agreement (§5.2) changes
+   *which* images are classified correctly more than *how many*. Accuracy alone would have hidden it.
+
+## 5.4 Shuffling image regions
+
+Translation keeps the spatial layout intact and only moves it. Shuffling breaks the layout while
+keeping every local piece. If a model relies on *where* parts are relative to each other (a head above
+a body, wheels below a car), shuffling should hurt; if it mostly recognizes local texture and parts,
+it should not hurt much.
+
+Two shuffles with different granularity:
+
+* **Region shuffle** (grid 4): $8\times8$ pixel regions. For the ViT with $p = 4$ each region is a
+  $2\times2$ block of patch tokens, moved as a unit with its internal order kept. For the CNN, every
+  boundary between swapped regions creates new, unnatural edges inside its $3\times3$ kernels.
+* **Token-aligned shuffle** (grid 8): $4\times4$ pixel regions, i.e. exactly one ViT patch each. This is
+  a permutation of the ViT's input tokens.
+
+We compare them at the same *fraction of displaced regions* (0, 25, 50 and 100%), i.e. 0/2/4/8 swaps on
+the $4\times4$ grid and 0/8/16/32 swaps on the $8\times8$ grid.
+
+%% code
+fractions = [0.0, 0.25, 0.5, 1.0]
+SHUFFLES = {"regions 8x8 px (grid 4)": (4, [0, 2, 4, 8]),
+            "tokens 4x4 px (grid 8)": (8, [0, 8, 16, 32])}
+
+
+def shuffle_curve(model: nn.Module, grid: int, swaps_list: Sequence[int]) -> List[float]:
+    return [accuracy_under(model, val_loader,
+                           lambda x, i, k=k: shuffle_regions(x, k, seed=123, indices=i, grid=grid))
+            for k in swaps_list]
+
+
+acc_shuffle = {(n, s): shuffle_curve(m, g, k) for n, m in models.items() for s, (g, k) in SHUFFLES.items()}
+fig, ax = plt.subplots(figsize=(7, 3.8))
+for i, n in enumerate(models):
+    for j, s in enumerate(SHUFFLES):
+        ax.plot(fractions, acc_shuffle[(n, s)], "o-" if j == 0 else "s--", color=f"C{i}", label=f"{n}, {s}")
+ax.set(xlabel="fraction of regions displaced", ylabel="validation accuracy", title="Accuracy under shuffling")
+ax.legend(fontsize=8)
+fig.tight_layout()
+
+%% code
+x4 = val_images[:4]
+show_images([shuffle_regions(x4, 8, indices=torch.arange(4))[i] for i in range(4)]
+            + [shuffle_regions(x4, 32, indices=torch.arange(4), grid=8)[i] for i in range(4)],
+            ["regions, 8 swaps"] * 4 + ["tokens, 32 swaps"] * 4, ncols=4, scale=2);
+
+%% md
+At 100% displacement the token-level shuffle leaves little recognizable structure to a human. Here,
+unlike under translation, the ordering of the two models reverses:
+
+* The **CNN collapses**. With all $8\times8$ regions displaced it falls from 90.1% to 31.1%, and with
+  all $4\times4$ pieces displaced to 18.7%, not far above chance (10%). Already 25% displaced tokens
+  cost it 36 points. The finer shuffle hurts it much more than the coarser one.
+* The **ViT degrades gracefully**: 79.7% → 50.8% (regions) and 54.0% (tokens) at full displacement,
+  and it is *ahead* of the CNN from 25% displacement on. For the ViT the finer shuffle is, if anything,
+  slightly less harmful.
+
+A plausible explanation for the difference is how each architecture sees a shuffled image. Every
+region boundary inside the image creates artificial edges and corners, and the CNN's $3\times3$
+kernels and its whole feature hierarchy are built from exactly such local configurations; the finer
+the shuffle, the more of them. For the $p = 4$ ViT both shuffles are pure permutations of intact
+tokens: each token's embedding is unchanged, only its position is wrong. The ViT's remaining accuracy
+on fully shuffled images (about 51–54%, five times chance) shows that much of CIFAR-10 can be
+classified from *what* is in the image (colours, textures, local parts) rather than from *where* it
+is; CIFAR-10 classes differ a lot in such statistics (sky for airplanes, water for ships, green for
+frogs).
+
+## 5.5 ViT ablations: positional embedding, patch size, pooling
+
+We now change one design choice of the baseline ViT ($p = 4$, learned positional embedding, class
+token) at a time and retrain with the identical recipe:
+
+| run | change |
+|---|---|
+| `vit_p4_nopos` | no positional embedding |
+| `vit_p2` | patch size 2 (256 tokens) |
+| `vit_p8` | patch size 8 (16 tokens) |
+| `vit_p4_mean` | average the patch tokens instead of using a class token |
+
+Changing one variable per run keeps the comparisons interpretable. Expect `vit_p2` to take several times
+longer to train than the baseline (Notebook 03, §3.6).
+
+%% code
+#@save
+ABLATIONS = {
+    "vit_p4_nopos": TrainConfig(model="vit", model_kwargs={"patch_size": 4, "use_pos_embed": False}),
+    "vit_p2": TrainConfig(model="vit", model_kwargs={"patch_size": 2}),
+    "vit_p8": TrainConfig(model="vit", model_kwargs={"patch_size": 8}),
+    "vit_p4_mean": TrainConfig(model="vit", model_kwargs={"patch_size": 4, "pool": "mean"}),
+}
+
+%% code
+abl = {name: train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN) for name, cfg in ABLATIONS.items()}
+
+%% code
+#@save
+def run_table(runs: Dict[str, nn.Module], suffix: str = "") -> pd.DataFrame:
+    """Final validation accuracy, cost and size of trained runs (from their saved logs)."""
+    rows = []
+    for name, m in runs.items():
+        s = load_summary(name + suffix)
+        tokens = (m.num_prefix + m.num_patches) if hasattr(m, "num_patches") else None
+        rows.append({"run": name, "params": s["parameters"], "tokens": tokens,
+                     "val acc (final)": s["final_val_acc"], "train min": s["train_minutes"],
+                     "peak GPU MB": s["peak_gpu_mb"]})
+    return pd.DataFrame(rows).set_index("run")
+
+%% code
+all_vits = {"vit_p4": models["vit_p4"], **abl}
+table_05 = run_table({"cnn": models["cnn"], **all_vits}, sfx)
+table_05.round(4)
+
+%% code
+plot_histories([f"vit_p8{sfx}", f"vit_p4{sfx}", f"vit_p2{sfx}"], ["ViT p=8", "ViT p=4", "ViT p=2"]);
+
+%% md
+**Accuracy versus compute.** The three patch sizes have almost the same number of parameters but
+very different costs:
+
+| | $p = 8$ | $p = 4$ | $p = 2$ |
+|---|---|---|---|
+| validation accuracy | 69.6% | **79.7%** | 76.8% |
+| training time | 1.9 min | 2.3 min | 10.2 min |
+| peak GPU memory | 164 MB | 456 MB | 2,324 MB |
+
+Going from $p = 8$ to $p = 4$ buys 10 points for 20% more training time. Going further to $p = 2$
+costs 4.5× the time and 5× the memory and *loses* 2.9 points. This is surprising if one expects finer
+resolution to help. The training curves suggest an explanation: for $p = 2$ the online training loss
+ends well below the validation loss (0.54 versus 0.69) and the validation accuracy flattens from about
+epoch 22, whereas for $p = 4$ the two stay close. The $p = 2$ model fits its training data at least as
+well but generalizes worse. A $2\times2$ patch (12 numbers) carries almost no local structure by
+itself, so nearly all spatial reasoning must be learned by attention over 256 tokens, which is a more
+flexible and less constrained model for the same 45k images. This interpretation is not tested here;
+it would predict that $p = 2$ benefits more than $p = 4$ from more data or stronger regularization.
+The trade-off is specific to this setting; at ImageNet resolution, the same cost argument is why
+$p = 16$ (and not $p = 4$) is the standard choice.
+
+**Positional embedding and pooling.** Removing the positional embedding costs 9.4 points
+(79.7% → 70.3%): on CIFAR-10 the ViT does use spatial layout, a lot. Mean pooling instead of a class
+token makes no difference (79.5% versus 79.7%).
+
+## 5.6 Without positional embeddings: a set of patches
+
+Notebook 03 (§3.7) showed that a ViT without positional embeddings is *exactly* invariant to
+permutations of its patch tokens in eval mode, because every operation after the patch embedding is
+permutation-equivariant and the class token sits outside the permutation. This holds for the trained
+model too, and it has a consequence for image-level shuffles: any shuffle of regions whose
+boundaries lie on the patch grid is a token permutation. The $8\times8$ region shuffle (2×2 tokens
+moved as blocks) and the token-aligned shuffle are both of this kind for $p = 4$. Translation is not:
+it moves pixels *within* patches (unless it is a multiple of 4) and replaces content at the borders.
+
+We check this numerically on the trained `vit_p4_nopos`.
+
+%% code
+m = abl["vit_p4_nopos"].eval()
+x = val_images[:256].to(device)
+with torch.no_grad():
+    logits = m(x)
+    tokens = m.embed_patches(x)
+    perm = torch.randperm(m.num_patches, device=device)
+    checks = {
+        "random token permutation": m.forward_tokens(tokens[:, perm]),
+        "region shuffle, 8 swaps": m(shuffle_regions(x, 8, indices=torch.arange(256))),
+        "token-aligned shuffle, 32 swaps": m(shuffle_regions(x, 32, indices=torch.arange(256), grid=8)),
+        "translation by 2 px": m(translate_right(x, 2)),
+    }
+for name, out in checks.items():
+    print(f"{name:34s} max |logit change| {(out - logits).abs().max():.2e} | "
+          f"predictions changed {(out.argmax(-1) != logits.argmax(-1)).float().mean():.1%}")
+m.train()
+with torch.no_grad():
+    a, b = m(x), m(shuffle_regions(x, 8, indices=torch.arange(256)))
+m.eval()
+print(f"\nsame region shuffle in TRAIN mode (dropout on): max |logit change| {(a - b).abs().max():.2e}")
+
+%% md
+The three patch-aligned shuffles leave the logits unchanged up to floating-point error (at most
+$3\times10^{-6}$, no prediction changes), whereas a 2-pixel translation changes 19% of the predictions,
+and in train mode dropout (which draws a different mask for each token position) also breaks the
+invariance. So the no-positional-embedding ViT cannot use spatial layout *at all*: its 70.3% is what a
+ViT reaches on CIFAR-10 from a bag of $4\times4$ patches.
+
+Compare the shuffle curves of the ViT with and without positional embedding.
+
+%% code
+acc_shuffle_abl = {n: {s: shuffle_curve(m, g, k) for s, (g, k) in SHUFFLES.items()}
+                   for n, m in {"cnn": models["cnn"], **all_vits}.items()}
+rows = {(n, s): v for n, d in acc_shuffle_abl.items() for s, v in d.items()}
+pd.DataFrame(rows, index=pd.Index([f"{int(100 * f)}% displaced" for f in fractions])).T.round(4)
+
+%% md
+`vit_p4_nopos` has flat rows (70.3%) by construction. Fully shuffled, `vit_p4` falls to 50.8–54.0%,
+about 17–20 points *below* the model that never had positional information. The model with positional
+embeddings has learned to rely on layout, and a scrambled layout is not "missing information" for it
+but misleading information: it sees token–position combinations it never saw in training. Mean
+pooling (`vit_p4_mean`) behaves like the class-token model under shuffling, so the reliance on layout
+comes from the positional embedding, not from the class token.
+
+The patch size changes how the two shuffles align with the tokens. At $p = 2$ an $8\times8$ region is
+a $4\times4$ block of tokens and a $4\times4$ piece a $2\times2$ block; both shuffles are again token
+permutations, and the two curves are close (44.1% and 46.2% at full displacement). At $p = 8$ a region
+is exactly one token, but a $4\times4$ piece cuts every patch into four: that shuffle changes the
+content of the tokens themselves, and it hurts much more (26.9% versus 46.0%).
+
+What the evidence does and does not show: accuracies far above chance under full shuffling show that
+much of CIFAR-10 can be classified without global layout. It does not show that layout is useless.
+The 9.4-point drop from removing the positional embedding, and the large drops of the CNN and of
+`vit_p4` under shuffling, show that both architectures use layout when they have it. Shuffling cannot
+separate "layout is needed" from "the model was trained on intact layouts and is confused by
+broken ones"; the no-positional-embedding model is the cleaner measurement of what layout-free
+classification can achieve.
+
+## 5.7 What the positional embeddings learn
+
+The learned positional embeddings are 1-D parameters: nothing tells the model that token 9 sits below
+token 1. Yet after training, embeddings of nearby patches tend to be similar (Dosovitskiy et al.,
+2021, Fig. 7). Below, each small panel belongs to one patch position (row $r$, column $c$ of the grid)
+and shows the cosine similarity of its embedding with the embeddings of all patch positions.
+
+%% code
+def plot_pos_embed_similarity(model: nn.Module, title: str) -> plt.Figure:
+    pe = model.pos_embed[0, model.num_prefix:].detach().cpu()           # [N, dim]
+    sim = F.normalize(pe, dim=1) @ F.normalize(pe, dim=1).T             # [N, N]
+    g = model.grid
+    fig, axes = plt.subplots(g, g, figsize=(5.5, 5.5))
+    for i, ax in enumerate(axes.flat):
+        ax.imshow(sim[i].view(g, g), vmin=-1, vmax=1, cmap="viridis")
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.suptitle(title, y=0.995)
+    fig.tight_layout(pad=0.2)
+    return fig
+
+
+plot_pos_embed_similarity(models["vit_p4"], "ViT p=4: cosine similarity of positional embeddings");
+plot_pos_embed_similarity(abl["vit_p8"], "ViT p=8");
+
+%% code
+def similarity_vs_distance(model: nn.Module) -> Tuple[np.ndarray, np.ndarray]:
+    """Mean cosine similarity of positional embeddings as a function of grid distance (pixels)."""
+    pe = model.pos_embed[0, model.num_prefix:].detach().cpu()
+    sim = F.normalize(pe, dim=1) @ F.normalize(pe, dim=1).T
+    g, p = model.grid, model.patch_size
+    rc = torch.stack(torch.meshgrid(torch.arange(g), torch.arange(g), indexing="ij"), -1).reshape(-1, 2).float()
+    dist = torch.cdist(rc, rc) * p
+    bins = torch.unique(dist.round())
+    means = [sim[(dist.round() == b) & (dist > 0)].mean().item() for b in bins if b > 0]
+    return bins[bins > 0].numpy(), np.array(means)
+
+
+fig, ax = plt.subplots(figsize=(6, 3.2))
+for name in ["vit_p8", "vit_p4", "vit_p2"]:
+    d, s = similarity_vs_distance(all_vits[name])
+    ax.plot(d, s, ".-", label=name)
+ax.axhline(0, color="gray", lw=0.6)
+ax.set(xlabel="distance between patch centres (pixels)", ylabel="mean cosine similarity",
+       title="Positional embeddings: similarity vs distance")
+ax.legend()
+fig.tight_layout()
+
+%% md
+The model has rediscovered a 2-D structure from the data alone. In the $p = 4$ panels each position
+is most similar to its own neighbourhood, and the similar region is stretched horizontally (positions
+in the same row resemble each other more than positions in the same column), which fits images whose
+content varies more from top to bottom (sky, object, ground) than from left to right. A second pattern
+is a centre–border distinction: interior positions resemble other interior positions, and border and
+corner positions resemble other border positions, even on the opposite side of the image. The
+embedding encodes "how far from the edge" as well as "where".
+
+The similarity-versus-distance curve summarizes the first pattern: for all three patch sizes, mean
+cosine similarity falls from about 0.75 for adjacent patches to about zero at 12 pixels and is
+slightly negative beyond. The isolated positive spike at 24 pixels (for $p = 4$ and $p = 8$) is likely
+the second pattern: pairs exactly 24 pixels apart along a row or column necessarily involve patches at
+or next to the border (for $p = 8$, opposite borders). At initialization
+the embeddings are independent random vectors, and the curve would be flat at about zero.
+
+## 5.8 How far does attention reach? (E1)
+
+A convolution's reach is fixed by its kernel. Attention's reach is learned. Following Dosovitskiy et
+al. (2021, Fig. 7, right) we compute for every head the **mean attention distance**: for each query
+patch, the attention-weighted average of the pixel distances to all key patches, averaged over query
+patches and images,
+
+$$
+\bar{d}_{\ell,h} = \mathbb{E}_{\mathbf{x}}\, \frac{1}{N}\sum_{i=1}^{N} \sum_{j=1}^{N} A^{(\ell,h)}_{ij}\, \lVert \mathbf{c}_i - \mathbf{c}_j \rVert ,
+$$
+
+where $\mathbf{c}_i$ is the pixel position of patch $i$ and the attention to the class token is
+excluded (the remaining weights are renormalized). This is the analogue of a receptive field size: a
+head with small $\bar d$ attends locally, like a convolution; a head with $\bar d$ near the value of
+uniform attention integrates information from the whole image.
+
+%% code
+#@save
+@torch.no_grad()
+def mean_attention_distance(model: nn.Module, images: torch.Tensor, batch: int = 250) -> torch.Tensor:
+    """[depth, heads] attention-weighted pixel distance between query and key patches
+    (class token excluded, weights renormalized), averaged over queries and images."""
+    dev = next(model.parameters()).device
+    model.eval()
+    g, p, pre = model.grid, model.patch_size, model.num_prefix
+    rc = torch.stack(torch.meshgrid(torch.arange(g), torch.arange(g), indexing="ij"), -1)
+    dist = (torch.cdist(rc.reshape(-1, 2).float(), rc.reshape(-1, 2).float()) * p).to(dev)
+    heads = model.blocks[0].attn.heads
+    total, n = torch.zeros(len(model.blocks), heads), 0
+    for i in range(0, len(images), batch):
+        x = images[i:i + batch].to(dev)
+        model(x, save_attention=True)
+        for layer, blk in enumerate(model.blocks):
+            a = blk.attn.last_attn[:, :, pre:, pre:]
+            a = a / a.sum(-1, keepdim=True)
+            total[layer] += (a * dist).sum(-1).mean(-1).sum(0).cpu()
+        n += x.size(0)
+    for blk in model.blocks:
+        blk.attn.last_attn = None
+    return total / n
+
+
+def uniform_attention_distance(model: nn.Module) -> float:
+    """Mean distance between patch centres: the value for uniform attention."""
+    g, p = model.grid, model.patch_size
+    rc = torch.stack(torch.meshgrid(torch.arange(g), torch.arange(g), indexing="ij"), -1).reshape(-1, 2).float()
+    return (torch.cdist(rc, rc) * p).mean().item()
+
+%% code
+dist_models = {"vit_p8": abl["vit_p8"], "vit_p4": models["vit_p4"], "vit_p2": abl["vit_p2"],
+               "vit_p4_nopos": abl["vit_p4_nopos"]}
+fig, axes = plt.subplots(1, len(dist_models), figsize=(14, 3.3), sharey=True)
+for ax, (name, m) in zip(axes, dist_models.items()):
+    d = mean_attention_distance(m, val_images)
+    for h in range(d.shape[1]):
+        ax.scatter(np.arange(1, d.shape[0] + 1) + 0.08 * (h - 1), d[:, h], s=22, label=f"head {h}")
+    ax.axhline(uniform_attention_distance(m), color="gray", ls="--", lw=0.8, label="uniform")
+    ax.set(title=name, xlabel="block", xticks=range(1, d.shape[0] + 1))
+axes[0].set_ylabel("mean attention distance (px)")
+axes[0].legend(fontsize=7)
+fig.tight_layout()
+
+%% md
+In large ViTs trained on lots of data, Dosovitskiy et al. observed a *mixture* in the early layers:
+some heads attend very locally (a learned version of a convolution's locality), others globally, and
+attention distances grow with depth. Our small models show only a weak version of this. Every head
+of every model has a mean attention distance between 11 and 17 pixels, against 16–16.6 pixels for
+uniform attention; no head is local in the sense of a $3\times3$ kernel (which would mean a distance of
+a few pixels). The most local heads are in the first two blocks (11.7 px for one head of block 2 at
+$p = 4$, 11.1 px for one head of block 1 at $p = 2$), and blocks 3–4 are close to uniform, so the
+"local early, global late" trend is present, but faint.
+
+The no-positional-embedding model is a control: it cannot know which patches are near each other, so
+any locality it shows must come from content similarity (neighbouring patches tend to look alike).
+Its heads stay between 14.3 and 16.7 pixels, closer to uniform than the heads of `vit_p4`; the extra
+locality of `vit_p4`'s early heads therefore comes mostly from its positional embedding.
+
+## 5.9 Effective receptive fields (E3)
+
+The theoretical receptive field of the CNN's last block covers the whole image (Notebook 01, §1.7),
+and every ViT token can attend to every patch. How much of that range is actually used? Luo et al.
+(2016) define the **effective receptive field** (ERF) of a unit as the gradient of the unit's output
+with respect to the input pixels: it shows how strongly each pixel can change that unit.
+
+We take a unit near the image centre in the last feature map (CNN: location $(4,4)$ of `block3`,
+summed over the 256 channels; ViT: the patch token at grid position $(4,4)$ after the last block,
+summed over its 192 features, before the final LayerNorm), compute
+$\big|\partial u / \partial \mathbf{x}\big|$ summed over colour channels, and average it over 100
+validation images. Both units are centred on pixel $(17.5, 17.5)$. We compare trained models with
+freshly initialized ones.
+
+%% code
+def erf_map(model: nn.Module, images: torch.Tensor) -> torch.Tensor:
+    """Mean |d unit / d input| [H, W] for a centre unit of the last feature map."""
+    dev = next(model.parameters()).device
+    model.eval()
+    x = images.clone().to(dev).requires_grad_(True)
+    if isinstance(model, SmallCNN):
+        unit = model.forward_features(x)[:, :, 4, 4].sum()
+    else:
+        t = model.embed_patches(x)
+        if model.cls_token is not None:
+            t = torch.cat([model.cls_token.expand(t.size(0), -1, -1), t], dim=1)
+        if model.pos_embed is not None:
+            t = t + model.pos_embed
+        for blk in model.blocks:
+            t = blk(t)
+        g = model.grid
+        unit = t[:, model.num_prefix + (g // 2) * g + g // 2].sum()
+    unit.backward()
+    return x.grad.abs().sum(1).mean(0).cpu()
+
+
+def radial_profile(m: torch.Tensor, centre: float = 17.5) -> Tuple[np.ndarray, np.ndarray]:
+    yy, xx = torch.meshgrid(torch.arange(32.0), torch.arange(32.0), indexing="ij")
+    r = torch.sqrt((yy - centre) ** 2 + (xx - centre) ** 2).round()
+    radii = torch.unique(r)
+    return radii.numpy(), np.array([m[r == k].mean().item() for k in radii])
+
+
+def radius_of_mass(m: torch.Tensor, frac: float = 0.5, centre: float = 17.5) -> float:
+    """Smallest radius around the centre containing `frac` of the total gradient mass."""
+    yy, xx = torch.meshgrid(torch.arange(32.0), torch.arange(32.0), indexing="ij")
+    r = torch.sqrt((yy - centre) ** 2 + (xx - centre) ** 2).flatten()
+    order = torch.argsort(r)
+    cum = torch.cumsum(m.flatten()[order], 0) / m.sum()
+    return r[order][torch.searchsorted(cum, torch.tensor(frac))].item()
+
+
+set_seed(0)
+fresh = {"cnn": build_model("cnn").to(device), "vit_p4": build_model("vit", patch_size=4).to(device)}
+erf_images = val_images[:100]
+erfs = {}
+for name in ["cnn", "vit_p4"]:
+    erfs[(name, "trained")] = erf_map(models[name], erf_images)
+    erfs[(name, "untrained")] = erf_map(fresh[name], erf_images)
+
+fig, axes = plt.subplots(1, 5, figsize=(16, 3.2))
+for ax, (key, m) in zip(axes, erfs.items()):
+    ax.imshow(m / m.max(), cmap="magma")
+    ax.set_title(f"{key[0]}, {key[1]}\n50% of mass within r = {radius_of_mass(m):.1f} px", fontsize=9)
+    ax.axis("off")
+for key, m in erfs.items():
+    r, prof = radial_profile(m / m.max())
+    axes[4].plot(r, prof, ".-", label=f"{key[0]}, {key[1]}")
+axes[4].set(yscale="log", xlabel="distance from unit centre (px)", ylabel="normalized |gradient|",
+            title="radial profile")
+axes[4].legend(fontsize=7)
+fig.tight_layout()
+
+%% md
+The two architectures have qualitatively different effective receptive fields.
+
+* **CNN.** A smooth blob around the centre whose gradient decays gradually with distance and vanishes
+  (below $10^{-6}$ of the peak) beyond about 22 pixels, where the theoretical $32\times32$ receptive
+  field ends. Half of the gradient mass lies within 8.3 pixels, so the *effective* receptive field is
+  much smaller than the theoretical one, as Luo et al. found. Surprisingly, training does not change it
+  at all at this level of summary: trained and untrained maps both have a 50%-mass radius of 8.3 pixels
+  and nearly the same radial profile. A plausible explanation is that for this shallow network the
+  shape is dictated by the architecture (how many paths of $3\times3$ convolutions and poolings connect
+  each pixel to the unit) more than by the learned weights; Luo et al. report that training enlarges the
+  ERF, but for much deeper networks than ours.
+* **ViT.** A sharp peak on the unit's own $4\times4$ patch on top of a flat plateau that covers the
+  *whole image* with no decay with distance. Untrained, every block is close to the identity
+  (Notebook 03, §3.4): the plateau sits at about $2\times10^{-3}$ of the peak and the 50%-mass radius is
+  1.6 pixels (about three quarters of the gradient falls inside the patch). After training the plateau
+  rises to about 5% of the peak; because it covers a thousand pixels, it now holds most of the gradient
+  mass, and the 50%-mass radius grows to 10.6 pixels.
+
+So training turns the ViT's token from "my patch only" into "my patch, plus everything, almost equally".
+There is no learned Gaussian-like decay: whatever locality the ViT has learned (§5.7, §5.8) is too weak
+to show up as a spatially decaying influence.
+
+## 5.10 Putting locality back into the ViT (E5)
+
+If the ViT's weakness on small datasets is the lack of locality, adding a little locality back should
+help. We try two published remedies, each changing only the tokenizer or the attention.
+
+**Shifted Patch Tokenization (SPT)** and **Locality Self-Attention (LSA)** (Lee, Lee & Song, 2021):
+
+* *SPT* widens what each token sees. The image is shifted by half a patch in the four diagonal
+  directions; the four shifted copies are concatenated with the original along the channel axis
+  ($5 \times 3 = 15$ channels), cut into $p\times p$ patches, flattened ($15p^2$ values), normalized
+  with LayerNorm and projected to $d$ dimensions. Each token now carries information about the pixels
+  around its patch, not only inside it.
+* *LSA* sharpens attention. It replaces the fixed temperature $\sqrt{d_h}$ in the softmax by a
+  learnable one, $\operatorname{softmax}(\mathbf{q}\mathbf{k}^\top/\tau)$, and masks the diagonal of the
+  score matrix, so a token cannot attend to itself and must gather information from others. A
+  learnable $\tau$ lets the model make attention more peaked than the default scale allows.
+
+**Convolutional stem** (Xiao et al., 2021): replace the single $p\times p$ stride-$p$ convolution by a
+few $3\times3$ convolutions with stride 2 (with BatchNorm and ReLU) followed by a $1\times1$
+convolution to $d$ channels. The token grid is still $8\times8$, but each token is now computed by a
+small CNN with overlapping receptive fields. Xiao et al. found that this "early convolution" makes ViTs
+markedly easier to optimize and less sensitive to the choice of optimizer and learning rate.
+
+Both are subclasses of `SmallViT` that override `make_patch_embed` (and, for LSA, the attention
+module through `attn_cls`). They are registered under new names, so `TrainConfig` and `train_or_load`
+work for them unchanged.
+
+%% code
+#@save
+class ShiftedPatchTokenizer(nn.Module):
+    """Shifted Patch Tokenization (Lee et al., 2021): original + 4 diagonal half-patch shifts,
+    concatenated on channels, patchified, LayerNorm, linear projection. Output [b, dim, g, g]."""
+
+    def __init__(self, patch_size: int, dim: int, in_ch: int = 3):
+        super().__init__()
+        self.p, self.s = patch_size, max(1, patch_size // 2)
+        self.norm = nn.LayerNorm(5 * in_ch * patch_size ** 2)
+        self.proj = nn.Linear(5 * in_ch * patch_size ** 2, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        s = self.s
+        xp = F.pad(x, (s, s, s, s))                      # zero padding (after standardization)
+        shifted = [x] + [xp[..., s + dy:s + dy + h, s + dx:s + dx + w]
+                         for dy, dx in [(-s, -s), (-s, s), (s, -s), (s, s)]]
+        patches = img_to_patches(torch.cat(shifted, dim=1), self.p)    # [b, N, 15 p^2]
+        tokens = self.proj(self.norm(patches))                         # [b, N, dim]
+        g = h // self.p
+        return tokens.transpose(1, 2).reshape(b, -1, g, g)
+
+
+class LocalitySelfAttention(MultiHeadSelfAttention):
+    """Locality Self-Attention (Lee et al., 2021): learnable temperature and diagonal masking."""
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0):
+        super().__init__(dim, heads, dropout)
+        self.temperature = nn.Parameter(torch.tensor(math.sqrt(self.head_dim)))
+
+    def attention_scores(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        scores = q @ k.transpose(-2, -1) / self.temperature
+        n = scores.size(-1)
+        eye = torch.eye(n, dtype=torch.bool, device=scores.device)
+        return scores.masked_fill(eye, float("-inf"))
+
+
+@register_model("vit_spt_lsa")
+class SPTLSAViT(SmallViT):
+    """SmallViT with Shifted Patch Tokenization and Locality Self-Attention."""
+
+    def __init__(self, **kwargs):
+        super().__init__(attn_cls=LocalitySelfAttention, **kwargs)
+
+    def make_patch_embed(self, patch_size: int, dim: int) -> nn.Module:
+        return ShiftedPatchTokenizer(patch_size, dim)
+
+
+@register_model("vit_convstem")
+class ConvStemViT(SmallViT):
+    """SmallViT whose patch embedding is a small convolutional stem (Xiao et al., 2021):
+    log2(p) x [3x3 conv stride 2, BN, ReLU], then a 1x1 convolution to dim channels."""
+
+    def make_patch_embed(self, patch_size: int, dim: int) -> nn.Module:
+        n_down = int(round(math.log2(patch_size)))
+        if 2 ** n_down != patch_size:
+            raise ValueError("the convolutional stem needs a power-of-two patch size")
+        layers, c_in = [], 3
+        for i in range(n_down):
+            c_out = dim // 2 ** (n_down - i)              # e.g. 48, 96 for dim 192, p 4
+            layers += [nn.Conv2d(c_in, c_out, 3, stride=2, padding=1, bias=False),
+                       nn.BatchNorm2d(c_out), nn.ReLU()]
+            c_in = c_out
+        layers.append(nn.Conv2d(c_in, dim, kernel_size=1))
+        return nn.Sequential(*layers)
+
+
+LOCALITY_VITS = {
+    "vit_p4_spt_lsa": TrainConfig(model="vit_spt_lsa", model_kwargs={"patch_size": 4}),
+    "vit_p4_convstem": TrainConfig(model="vit_convstem", model_kwargs={"patch_size": 4}),
+}
+
+%% code
+for name, cfg in LOCALITY_VITS.items():
+    m = cfg.build()
+    print(f"{name:16s} {count_params(m):>10,} parameters | patch embedding "
+          f"{count_params(m.patch_embed):>7,} | output grid {tuple(m.patch_embed(torch.rand(1, 3, 32, 32)).shape)}")
+print(f"{'vit_p4':16s} {count_params(build_model('vit', patch_size=4)):>10,} parameters")
+
+%% md
+The SPT tokenizer's linear projection is five times wider than the baseline patch embedding, and the
+convolutional stem adds about 50k parameters; both stay within 5% of the baseline ViT. We train both
+with the shared recipe.
+
+%% code
+loc = {name: train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN) for name, cfg in LOCALITY_VITS.items()}
+plot_histories([f"vit_p4{sfx}", f"vit_p4_spt_lsa{sfx}", f"vit_p4_convstem{sfx}", f"cnn{sfx}"],
+               ["ViT", "ViT + SPT + LSA", "ViT + conv stem", "CNN"]);
+run_table({"cnn": models["cnn"], "vit_p4": models["vit_p4"], **loc}, sfx).round(4)
+
+%% md
+Each modification adds locality in a different place: SPT in what a token sees, LSA in how sharply
+tokens attend, the convolutional stem in how tokens are computed. Neither closes much of the
+10-point gap to the CNN under our recipe:
+
+* The **convolutional stem** helps a little: 80.5% versus 79.7%, with training time up from 2.3 to
+  2.8 minutes. It fits the training data faster than the baseline (its online training accuracy ends
+  above its validation accuracy, 83% versus 80.5%), which is consistent with Xiao et al.'s finding that
+  an early convolution mainly makes optimization easier.
+* **SPT + LSA** *hurts*: 75.7%, 4 points below the baseline. This contradicts what Lee et al. report
+  for small datasets. Its training curves suggest it is the slowest of the three to fit (online
+  training accuracy about 77% at the end), so a plausible explanation is the training budget: Lee et
+  al. train for many more epochs with stronger augmentation, and the extra flexibility of a learnable
+  temperature and the masked diagonal may need that budget to pay off. We have not tested this.
+
+The attention distances of the modified models show whether their attention also became more local.
+
+%% code
+fig, axes = plt.subplots(1, 2, figsize=(8, 3.2), sharey=True)
+for ax, (name, m) in zip(axes, loc.items()):
+    d = mean_attention_distance(m, val_images)
+    for h in range(d.shape[1]):
+        ax.scatter(np.arange(1, d.shape[0] + 1) + 0.08 * (h - 1), d[:, h], s=22, label=f"head {h}")
+    ax.axhline(uniform_attention_distance(m), color="gray", ls="--", lw=0.8, label="uniform")
+    ax.set(title=name, xlabel="block", xticks=range(1, d.shape[0] + 1))
+axes[0].set_ylabel("mean attention distance (px)")
+axes[0].legend(fontsize=7)
+fig.tight_layout()
+
+%% md
+With the convolutional stem, all three heads of block 1 become more local (13.4–14.5 pixels) and the
+later blocks approach uniform attention, a cleaner "local early, global late" pattern than the
+baseline's. SPT + LSA shows its most local heads in block 2 (12.8–14.8 pixels) and near-uniform heads
+elsewhere. For LSA the diagonal is masked, so a token never attends to itself; its distances are
+therefore at least one patch, which slightly raises the numbers compared with the baseline.
+
+## 5.11 All models at a glance
+
+Clean validation accuracy and accuracy under four perturbations for every model of this notebook.
+
+%% code
+everything = {"cnn": models["cnn"], **all_vits, **loc}
+PERTURB = {
+    "clean": None,
+    "shift 2 px": lambda x, i: translate_right(x, 2),
+    "shift 4 px": lambda x, i: translate_right(x, 4),
+    "shift 8 px": lambda x, i: translate_right(x, 8),
+    "4 region swaps": lambda x, i: shuffle_regions(x, 4, indices=i),
+    "16 token swaps": lambda x, i: shuffle_regions(x, 16, indices=i, grid=8),
+}
+summary_05 = pd.DataFrame({name: {k: accuracy_under(m, val_loader, fn) for k, fn in PERTURB.items()}
+                           for name, m in everything.items()}).T
+summary_05.round(4)
+
+%% md
+## Summary
+
+* **Translation.** Neither trained model is exactly invariant. The CNN keeps its accuracy up to 5
+  pixels and loses 3.4 points at 8; the ViT loses 8.0 points at 8. The ViT's features and predictions
+  are clearly more stable at the patch-aligned shift of 4 pixels than at 3 or 5, but its accuracy
+  shows no such bump.
+* **Shuffling reverses the ranking.** Fully shuffled, the CNN falls to 19–31% while the ViT keeps
+  51–54%: the CNN depends on intact local configurations, the ViT treats shuffled patches as intact
+  tokens in wrong places.
+* **Positional embedding.** Without it the ViT is exactly invariant to every patch-aligned shuffle and
+  reaches 70.3%, 9.4 points below the baseline: the ViT uses layout, and the learned embeddings
+  recover a 2-D, row-dominated structure plus a centre–border distinction from data alone.
+* **Patch size.** $p = 4$ is best (79.7%); $p = 8$ loses 10 points; $p = 2$ costs 4.5× the time and 5×
+  the memory and loses 2.9 points, apparently by generalizing worse.
+* **Locality.** Our small ViTs learn only weak locality: no attention head has a mean distance below
+  11 pixels, and the trained ViT's effective receptive field is its own patch plus a flat, image-wide
+  plateau, while the CNN's is a smooth blob with half its mass within 8 pixels.
+* **Adding locality back** helps only a little at this budget: a convolutional stem gives +0.8 points,
+  SPT + LSA −4.0 points; the CNN stays 10 points ahead. Both modified ViTs become much more sensitive
+  to shuffling than the baseline ViT (45–47% versus 70% with 16 token swaps).
+
+## References
+
+* A. Dosovitskiy et al. An image is worth 16x16 words: Transformers for image recognition at scale. *ICLR*, 2021 (Fig. 7: positional embedding similarity and attention distance).
+* W. Luo, Y. Li, R. Urtasun, R. Zemel. Understanding the effective receptive field in deep convolutional neural networks. *NeurIPS*, 2016.
+* S. H. Lee, S. Lee, B. C. Song. Vision Transformer for small-size datasets. arXiv:2112.13492, 2021.
+* T. Xiao, M. Singh, E. Mintun, T. Darrell, P. Dollár, R. Girshick. Early convolutions help transformers see better. *NeurIPS*, 2021.
+* M. Naseer et al. Intriguing properties of vision transformers. *NeurIPS*, 2021 (patch shuffling and occlusion).
+* A. Azulay, Y. Weiss. Why do deep convolutional networks generalize so poorly to small image transformations? *JMLR*, 2019.
+* R. Zhang. Making convolutional networks shift-invariant again. *ICML*, 2019.
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §7.1 (from fully connected layers to convolutions), §11.8 (Vision Transformers). https://d2l.ai

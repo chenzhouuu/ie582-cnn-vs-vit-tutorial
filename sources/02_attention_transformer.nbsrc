@@ -1,0 +1,439 @@
+%% md
+# 2. Attention and the Transformer Block
+
+The Vision Transformer replaces convolutions with **self-attention**, an operation in which every
+element of a sequence computes a weighted average of all elements, with weights that depend on the
+content. This notebook builds attention from first principles, implements multi-head self-attention
+and a Transformer block from scratch, and checks each piece against PyTorch.
+
+**Outline.** 2.1 Attention as soft lookup · 2.2 Scaled dot-product attention · 2.3 Self-attention
+and permutation equivariance · 2.4 Multi-head attention · 2.5 Cost · 2.6 Positional encodings ·
+2.7 Layer normalization · 2.8 The Transformer block
+
+%% code
+from ie582_tutorial import *
+
+set_seed(42)
+device = get_device()
+
+%% md
+## 2.1 Attention as a soft dictionary lookup
+
+A Python dictionary maps a *query* to the *value* stored under an exactly matching *key*. Attention
+relaxes "exactly matching" to "similar": given a query $\mathbf{q}$ and pairs
+$(\mathbf{k}_i, \mathbf{v}_i)$, it returns a weighted average of all values,
+
+$$
+\operatorname{Attention}(\mathbf{q}, \{(\mathbf{k}_i, \mathbf{v}_i)\}) = \sum_{i=1}^{m} \alpha(\mathbf{q}, \mathbf{k}_i)\, \mathbf{v}_i,
+\qquad \alpha(\mathbf{q}, \mathbf{k}_i) = \frac{\exp a(\mathbf{q}, \mathbf{k}_i)}{\sum_j \exp a(\mathbf{q}, \mathbf{k}_j)},
+$$
+
+where $a$ is a *scoring function* and the softmax makes the weights positive and sum to one.
+
+This idea is older than deep learning. **Nadaraya–Watson kernel regression** (1964) predicts
+$f(x)$ as an average of training targets $y_i$, weighted by how close $x$ is to each training input
+$x_i$; with a Gaussian kernel the score is $a(x, x_i) = -\tfrac{1}{2}(x - x_i)^2 / h^2$. Queries are
+test inputs, keys are training inputs, values are training targets (d2l §11.2).
+
+%% code
+torch.manual_seed(0)
+x_train, _ = torch.sort(torch.rand(50) * 5)
+f = lambda x: 2 * torch.sin(x) + x ** 0.8
+y_train = f(x_train) + torch.randn(50) * 0.5
+x_test = torch.linspace(0, 5, 100)
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.2))
+for ax, h in zip(axes, [0.1, 0.3, 1.0]):
+    scores = -0.5 * ((x_test[:, None] - x_train[None, :]) / h) ** 2   # [queries, keys]
+    weights = scores.softmax(dim=1)
+    ax.plot(x_test, f(x_test), "k--", lw=1, label="truth")
+    ax.plot(x_test, weights @ y_train, "C0", label="attention estimate")
+    ax.plot(x_train, y_train, "o", ms=3, color="C1", alpha=0.6, label="data")
+    ax.set_title(f"bandwidth h = {h}")
+axes[0].legend(fontsize=8)
+fig.tight_layout()
+
+%% md
+The bandwidth $h$ sets how *peaked* the attention weights are: small $h$ attends to the nearest
+points only (low bias, high variance), large $h$ averages broadly (smooth, biased). In a Transformer
+nothing is fixed: queries, keys and values are all *learned* linear projections of the input, so the
+network decides what "similar" means.
+
+## 2.2 Scaled dot-product attention
+
+The Transformer (Vaswani et al., 2017) uses the dot product as the score. Stacking $n$ queries in
+$\mathbf{Q} \in \mathbb{R}^{n\times d}$, $m$ keys in $\mathbf{K}\in\mathbb{R}^{m\times d}$ and values
+in $\mathbf{V}\in\mathbb{R}^{m\times d_v}$:
+
+$$
+\operatorname{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) =
+\operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d}}\right)\mathbf{V} \in \mathbb{R}^{n\times d_v}.
+$$
+
+**Why divide by $\sqrt{d}$?** If the entries of $\mathbf{q}$ and $\mathbf{k}$ are independent with
+mean 0 and variance 1, then $\mathbf{q}^\top\mathbf{k}$ has variance $d$. For large $d$ the scores
+are large, the softmax saturates to a one-hot vector, and its gradient vanishes. Dividing by
+$\sqrt{d}$ restores unit variance. The experiment below shows both effects.
+
+%% code
+torch.manual_seed(0)
+for d in [16, 64, 256]:
+    q, k = torch.randn(1000, d), torch.randn(1000, 8, d)
+    raw = (q[:, None, :] * k).sum(-1)                  # 1000 queries x 8 keys
+    for name, s in [("unscaled", raw), ("scaled", raw / math.sqrt(d))]:
+        p = s.softmax(-1)
+        print(f"d={d:3d} {name:8s}: score std {s.std():5.2f} | mean max weight "
+              f"{p.max(-1).values.mean():.2f}")
+
+%% code
+#@save
+def scaled_dot_product_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                                 mask: Optional[torch.Tensor] = None
+                                 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """q: [..., n, d], k: [..., m, d], v: [..., m, dv]; mask (bool, True = keep): [..., n, m].
+    Returns (output [..., n, dv], attention weights [..., n, m])."""
+    scores = q @ k.transpose(-2, -1) / math.sqrt(q.size(-1))
+    if mask is not None:
+        scores = scores.masked_fill(~mask, float("-inf"))
+    weights = scores.softmax(dim=-1)
+    return weights @ v, weights
+
+%% code
+q, k, v = torch.randn(2, 5, 16), torch.randn(2, 7, 16), torch.randn(2, 7, 32)
+out, w = scaled_dot_product_attention(q, k, v)
+ref = F.scaled_dot_product_attention(q, k, v)           # PyTorch's fused implementation
+print("output", tuple(out.shape), "| weights", tuple(w.shape),
+      "| rows sum to 1:", torch.allclose(w.sum(-1), torch.ones(2, 5)),
+      "| max |ours - PyTorch|:", f"{(out - ref).abs().max():.1e}")
+
+%% md
+A **mask** removes some keys from consideration by setting their scores to $-\infty$ (weight 0).
+Language models use a causal mask so that a word cannot attend to later words; image classifiers
+normally use no mask, because every patch may look at every other patch.
+
+## 2.3 Self-attention and permutation equivariance
+
+In **self-attention** the queries, keys and values all come from the same sequence
+$\mathbf{X}\in\mathbb{R}^{n\times d}$ through learned matrices:
+$\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$, $\mathbf{K}=\mathbf{X}\mathbf{W}_K$, $\mathbf{V}=\mathbf{X}\mathbf{W}_V$.
+Every output token is a content-dependent mixture of *all* input tokens.
+
+An important property: self-attention has **no notion of order**. Let $\mathbf{P}$ be a permutation
+matrix that reorders the tokens. Then
+
+$$
+\operatorname{SA}(\mathbf{P}\mathbf{X})
+= \operatorname{softmax}\!\Big(\tfrac{\mathbf{P}\mathbf{Q}\mathbf{K}^\top\mathbf{P}^\top}{\sqrt d}\Big)\mathbf{P}\mathbf{V}
+= \mathbf{P}\operatorname{softmax}\!\Big(\tfrac{\mathbf{Q}\mathbf{K}^\top}{\sqrt d}\Big)\mathbf{P}^\top\mathbf{P}\mathbf{V}
+= \mathbf{P}\operatorname{SA}(\mathbf{X}),
+$$
+
+using that a row-wise softmax commutes with permuting rows and columns, and
+$\mathbf{P}^\top\mathbf{P} = \mathbf{I}$. Reordering the input reorders the output in the same way:
+self-attention is **permutation-equivariant**. Any per-token operation (linear layers, MLPs,
+LayerNorm) is too. A Transformer that sees an image as a *set* of patches therefore cannot know
+where each patch came from, unless we add position information explicitly (§2.6).
+
+%% code
+torch.manual_seed(0)
+d = 16
+X = torch.randn(6, d)
+Wq, Wk, Wv = (torch.randn(d, d) / math.sqrt(d) for _ in range(3))
+sa = lambda X: scaled_dot_product_attention(X @ Wq, X @ Wk, X @ Wv)[0]
+perm = torch.randperm(6)
+print("permutation:", perm.tolist())
+print("SA(PX) == P SA(X):", torch.allclose(sa(X[perm]), sa(X)[perm], atol=1e-6))
+
+%% md
+## 2.4 Multi-head attention
+
+One attention pattern per layer is limiting: a token may need to gather colour information from one
+place and shape information from another. **Multi-head attention** runs $h$ attention operations in
+parallel on lower-dimensional projections and concatenates the results:
+
+$$
+\operatorname{head}_i = \operatorname{Attention}(\mathbf{X}\mathbf{W}_Q^{(i)}, \mathbf{X}\mathbf{W}_K^{(i)}, \mathbf{X}\mathbf{W}_V^{(i)}),
+\qquad
+\operatorname{MSA}(\mathbf{X}) = [\operatorname{head}_1, \dots, \operatorname{head}_h]\,\mathbf{W}_O,
+$$
+
+with $\mathbf{W}^{(i)}_{Q,K,V}\in\mathbb{R}^{d\times d/h}$ and $\mathbf{W}_O\in\mathbb{R}^{d\times d}$.
+The total cost is about the same as one head of full width. In code we compute $\mathbf{Q},\mathbf{K},
+\mathbf{V}$ for all heads with a single `Linear(d, 3d)` and reshape `[b, n, 3d]` into
+`[3, b, heads, n, d/h]`. The module can store its attention weights (`save_attention=True`),
+which we use for visualization in Notebooks 05 and 06.
+
+%% code
+#@save
+class MultiHeadSelfAttention(nn.Module):
+    """Multi-head self-attention with a fused QKV projection; optionally stores the
+    attention probabilities of the last forward pass in ``last_attn`` ([b, heads, n, n])."""
+
+    def __init__(self, dim: int, heads: int, dropout: float = 0.0):
+        super().__init__()
+        if dim % heads:
+            raise ValueError("dim must be divisible by heads")
+        self.heads, self.head_dim = heads, dim // heads
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.attn_drop = nn.Dropout(dropout)
+        self.proj = nn.Linear(dim, dim)
+        self.proj_drop = nn.Dropout(dropout)
+        self.last_attn: Optional[torch.Tensor] = None
+
+    def attention_scores(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        """Pre-softmax scores [b, heads, n, n]; subclasses may change this (Notebook 05)."""
+        return q @ k.transpose(-2, -1) / math.sqrt(self.head_dim)
+
+    def forward(self, x: torch.Tensor, save_attention: bool = False) -> torch.Tensor:
+        b, n, d = x.shape
+        qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]                     # each [b, heads, n, head_dim]
+        attn = self.attention_scores(q, k).softmax(dim=-1)   # [b, heads, n, n]
+        self.last_attn = attn.detach() if save_attention else None
+        out = (self.attn_drop(attn) @ v).transpose(1, 2).reshape(b, n, d)   # concat heads
+        return self.proj_drop(self.proj(out))
+
+%% md
+To check the implementation we copy its weights into PyTorch's `nn.MultiheadAttention` (which
+stores the same fused projection as `in_proj_weight`) and compare outputs and head-averaged
+attention weights.
+
+%% code
+torch.manual_seed(0)
+dim, heads = 48, 3
+ours = MultiHeadSelfAttention(dim, heads).eval()
+ref = nn.MultiheadAttention(dim, heads, batch_first=True).eval()
+with torch.no_grad():
+    ref.in_proj_weight.copy_(ours.qkv.weight)
+    ref.in_proj_bias.copy_(ours.qkv.bias)
+    ref.out_proj.weight.copy_(ours.proj.weight)
+    ref.out_proj.bias.copy_(ours.proj.bias)
+x = torch.randn(4, 10, dim)
+with torch.no_grad():
+    y_ours = ours(x, save_attention=True)
+    y_ref, w_ref = ref(x, x, x, need_weights=True, average_attn_weights=True)
+print("max |output difference|:", f"{(y_ours - y_ref).abs().max():.1e}")
+print("max |attention difference| (head average):",
+      f"{(ours.last_attn.mean(1) - w_ref).abs().max():.1e}")
+print("parameters:", count_params(ours), "=", f"4*d^2 + 4*d = {4 * dim * dim + 4 * dim}")
+
+%% md
+## 2.5 What does attention cost?
+
+For $n$ tokens of width $d$, one self-attention layer needs
+
+| Part | MACs | Memory for activations |
+|---|---|---|
+| Q, K, V projections | $3nd^2$ | $3nd$ |
+| scores $\mathbf{Q}\mathbf{K}^\top$ | $n^2 d$ | $h n^2$ (the attention matrices) |
+| weighted sum $\mathbf{A}\mathbf{V}$ | $n^2 d$ | $nd$ |
+| output projection | $nd^2$ | $nd$ |
+
+The projections grow linearly in $n$; the attention products grow **quadratically**. For short
+sequences the $4nd^2$ term dominates, for long sequences the $2n^2 d$ term: the crossover is at
+$n = 2d$. A $3\times3$ convolution layer with $d$ channels on $n$ pixels costs $9nd^2$, linear in $n$,
+but each output sees only 9 inputs. Attention pays quadratically for a *global* receptive field in
+every layer. We will see in Notebook 03 that the number of tokens of a ViT is set by the patch size,
+so the patch size directly controls this quadratic term.
+
+%% code
+#@save
+def attention_macs(n: int, dim: int) -> Dict[str, int]:
+    """MACs of one multi-head self-attention layer on n tokens of width dim."""
+    return {"qkv": 3 * n * dim * dim, "scores": n * n * dim,
+            "weighted_sum": n * n * dim, "out_proj": n * dim * dim}
+
+%% code
+dim = 192
+for n in [16, 64, 256, 1024]:
+    m = attention_macs(n, dim)
+    quad = m["scores"] + m["weighted_sum"]
+    print(f"n = {n:4d}: total {sum(m.values()) / 1e6:7.1f} M MACs, "
+          f"quadratic part {100 * quad / sum(m.values()):4.1f}%")
+
+%% md
+## 2.6 Positional encodings
+
+Because self-attention is permutation-equivariant, position information must be *added to the
+tokens*. Two common choices:
+
+**Sinusoidal encoding** (Vaswani et al., 2017). Position $i$ gets a fixed vector $\mathbf{p}_i$ with
+
+$$
+p_{i,2j} = \sin\!\big(i / 10000^{2j/d}\big), \qquad p_{i,2j+1} = \cos\!\big(i / 10000^{2j/d}\big).
+$$
+
+Each pair of dimensions is a sinusoid with its own frequency, like the bits of a binary counter
+written with smooth waves: low dimensions change quickly with position, high dimensions slowly. For
+any fixed offset $\delta$, $\mathbf{p}_{i+\delta}$ is a linear function (a rotation) of
+$\mathbf{p}_i$, which makes relative positions easy to read out.
+
+**Learned encoding** (BERT, ViT). Each position gets a free parameter vector, initialized randomly
+and trained with the rest of the model. It is more flexible but must learn all spatial relations
+from data; in Notebook 05 we visualize what the ViT's learned embeddings look like after training.
+
+Other options include 2-D sinusoidal encodings for images and *relative* position biases added to
+the attention scores (used, e.g., in the Swin Transformer).
+
+%% code
+#@save
+def sinusoidal_positional_encoding(n: int, dim: int, base: float = 10000.0) -> torch.Tensor:
+    """[n, dim] fixed sinusoidal encoding (Vaswani et al., 2017); dim must be even."""
+    pos = torch.arange(n, dtype=torch.float32)[:, None]
+    freq = base ** (-torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+    pe = torch.zeros(n, dim)
+    pe[:, 0::2] = torch.sin(pos * freq)
+    pe[:, 1::2] = torch.cos(pos * freq)
+    return pe
+
+%% code
+pe = sinusoidal_positional_encoding(64, 128)
+sim = F.normalize(pe, dim=1) @ F.normalize(pe, dim=1).T
+fig, axes = plt.subplots(1, 3, figsize=(14, 3.4))
+axes[0].imshow(pe.T, aspect="auto", cmap="RdBu")
+axes[0].set(xlabel="position i", ylabel="dimension", title="encoding p_i (columns)")
+for j in [0, 1, 20, 60]:
+    axes[1].plot(pe[:, j], label=f"dim {j}")
+axes[1].set(xlabel="position i", title="individual dimensions")
+axes[1].legend(fontsize=7)
+im = axes[2].imshow(sim, cmap="viridis")
+axes[2].set(xlabel="position j", ylabel="position i", title="cosine similarity p_i, p_j")
+fig.colorbar(im, ax=axes[2])
+fig.tight_layout()
+
+%% md
+The similarity matrix (right) shows the property we want: an encoding is most similar to itself and
+to nearby positions, and the similarity depends only on the distance $|i-j|$ (the bands are
+parallel to the diagonal).
+
+## 2.7 Layer normalization
+
+Transformers normalize with **LayerNorm** (Ba et al., 2016) instead of BatchNorm: the mean and
+variance are computed over the $d$ features *of each token separately*, followed by a learned
+per-feature scale and shift. Unlike BatchNorm, LayerNorm does not depend on the other examples in the
+batch and behaves identically in train and eval mode, which suits variable-length sequences.
+
+| | normalizes over | statistics from | train vs eval |
+|---|---|---|---|
+| BatchNorm2d | batch $\times$ height $\times$ width, per channel | mini-batch / running average | differ |
+| LayerNorm | features, per token | the token itself | identical |
+
+%% code
+torch.manual_seed(0)
+x = torch.randn(2, 5, 8) * 4 + 2
+ln = nn.LayerNorm(8)
+manual = (x - x.mean(-1, keepdim=True)) / torch.sqrt(x.var(-1, unbiased=False, keepdim=True) + 1e-5)
+print("max |manual - nn.LayerNorm|:", f"{(manual - ln(x)).abs().max():.1e}")
+print("train == eval output:", torch.equal(ln.train()(x), ln.eval()(x)))
+
+%% md
+## 2.8 The Transformer block
+
+A Transformer encoder block combines multi-head self-attention (mixing information *across tokens*)
+with a small MLP applied to *each token independently* (mixing information *across features*), each
+wrapped in a residual connection. The original Transformer normalized after the residual addition
+(Post-LN); ViT and most modern models normalize before each sub-layer (Pre-LN):
+
+$$
+\text{Pre-LN:}\quad \mathbf{X}' = \mathbf{X} + \operatorname{MSA}(\operatorname{LN}(\mathbf{X})), \qquad
+\mathbf{Y} = \mathbf{X}' + \operatorname{MLP}(\operatorname{LN}(\mathbf{X}')).
+$$
+
+The MLP is $\operatorname{Linear}(d, rd) \to \operatorname{GELU} \to \operatorname{Linear}(rd, d)$
+with expansion ratio $r$ (4 in the original ViT, 2 in our small model). GELU,
+$x\,\Phi(x)$ with $\Phi$ the standard normal CDF, is a smooth version of ReLU.
+
+**Why Pre-LN?** In Pre-LN the residual path from input to output is an identity with nothing in the
+way, so every block receives a gradient of similar size. In Post-LN every block's output passes
+through a normalization; Xiong et al. (2020) show that at initialization the parameters near the
+output then receive much larger gradients than the rest, which is why Post-LN Transformers need a
+learning-rate warm-up to train stably. The experiment below compares the gradient norm of each
+block's parameters at initialization in a 12-block stack.
+
+%% code
+#@save
+class TransformerBlock(nn.Module):
+    """Pre-norm Transformer encoder block: x + MSA(LN(x)), then x + MLP(LN(x))."""
+
+    def __init__(self, dim: int, heads: int, mlp_ratio: float = 2.0, dropout: float = 0.0,
+                 attn_cls: type = MultiHeadSelfAttention):
+        super().__init__()
+        hidden = int(dim * mlp_ratio)
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = attn_cls(dim, heads, dropout)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, hidden), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(hidden, dim), nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor, save_attention: bool = False) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), save_attention=save_attention)
+        return x + self.mlp(self.norm2(x))
+
+%% code
+class PostLNBlock(TransformerBlock):
+    """Original (Post-LN) ordering, for comparison only: LN(x + MSA(x)), then LN(x + MLP(x))."""
+
+    def forward(self, x, save_attention=False):
+        x = self.norm1(x + self.attn(x))
+        return self.norm2(x + self.mlp(x))
+
+
+def block_grad_norms(block_cls, depth=12, dim=192, seed=0):
+    torch.manual_seed(seed)
+    blocks = nn.Sequential(*[block_cls(dim, 3) for _ in range(depth)])
+    x, target = torch.randn(32, 65, dim), torch.randn(32, 65, dim)
+    F.mse_loss(blocks(x), target).backward()        # regression to a random target
+    return [torch.sqrt(sum(p.grad.pow(2).sum() for p in b.parameters())).item() for b in blocks]
+
+
+fig, ax = plt.subplots(figsize=(6, 3.2))
+for cls, name in [(TransformerBlock, "Pre-LN"), (PostLNBlock, "Post-LN")]:
+    ax.plot(range(1, 13), block_grad_norms(cls), "o-", label=name)
+ax.set(xlabel="block (1 = closest to input)", ylabel="gradient norm", yscale="log",
+       title="Gradient norm per block at initialization")
+ax.legend()
+fig.tight_layout()
+
+%% md
+With Post-LN the last block receives a gradient about five times larger than each of the other
+eleven, and the others receive about a tenth of what they get under Pre-LN. Pre-LN keeps the
+gradient magnitudes nearly even across depth. With one learning rate for all parameters, Post-LN
+therefore takes steps that are too large for the last block or too small for the rest. This is a
+property at initialization only, but it is the one that decides whether the first steps of training
+are stable.
+
+A block preserves the shape `[batch, tokens, dim]`, so blocks can be stacked freely. Its parameter
+count does not depend on the number of tokens: the same weights process 16 or 1,024 tokens.
+
+%% code
+block = TransformerBlock(dim=192, heads=3, mlp_ratio=2.0)
+for n in [16, 64, 256]:
+    print(f"{n:3d} tokens: output {tuple(block(torch.randn(2, n, 192)).shape)}")
+print(f"parameters per block: {count_params(block):,} "
+      f"(attention {count_params(block.attn):,}, MLP {count_params(block.mlp):,}, "
+      f"LayerNorms {count_params(block.norm1) + count_params(block.norm2):,})")
+
+%% md
+## Summary
+
+* Attention is a differentiable dictionary lookup: a softmax-weighted average of values, with
+  weights from query–key similarity. Scaling by $\sqrt d$ keeps the softmax from saturating.
+* Self-attention is permutation-equivariant: without positional encodings a Transformer treats its
+  input as a set.
+* Multi-head attention runs several attention patterns in parallel at about the cost of one.
+* Attention cost is quadratic in the number of tokens; projections and MLPs are linear.
+* The Pre-LN Transformer block (MSA and MLP, each with LayerNorm and a residual) is the building block
+  of the Vision Transformer.
+
+## References
+
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, Ch. 11 (attention mechanisms and Transformers). https://d2l.ai
+* S. J. D. Prince. *Understanding Deep Learning*, Ch. 12 (Transformers). MIT Press, 2023.
+* C. M. Bishop, H. Bishop. *Deep Learning: Foundations and Concepts*, Ch. 12. Springer, 2024.
+* A. Vaswani et al. Attention is all you need. *NeurIPS*, 2017.
+* E. A. Nadaraya. On estimating regression. *Theory of Probability & Its Applications*, 1964; G. S. Watson. Smooth regression analysis. *Sankhyā*, 1964.
+* J. L. Ba, J. R. Kiros, G. E. Hinton. Layer normalization. arXiv:1607.06450, 2016.
+* R. Xiong et al. On layer normalization in the Transformer architecture. *ICML*, 2020.
+* D. Hendrycks, K. Gimpel. Gaussian error linear units (GELUs). arXiv:1606.08415, 2016.

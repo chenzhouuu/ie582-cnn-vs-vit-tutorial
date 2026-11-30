@@ -1,0 +1,9 @@
+{
+  "name": "vit_p4_mixup",
+  "parameters": 1212490,
+  "final_val_acc": 0.7581999897956848,
+  "best_val_acc": 0.7588000297546387,
+  "train_minutes": 2.317349755833857,
+  "peak_gpu_mb": 501.5048828125,
+  "device": "NVIDIA RTX A6000"
+}

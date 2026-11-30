@@ -1,0 +1,9 @@
+{
+  "name": "cnn_n5000",
+  "parameters": 1148874,
+  "final_val_acc": 0.7480000257492065,
+  "best_val_acc": 0.7519999742507935,
+  "train_minutes": 0.20590696167976905,
+  "peak_gpu_mb": 333.98974609375,
+  "device": "NVIDIA RTX A6000"
+}
