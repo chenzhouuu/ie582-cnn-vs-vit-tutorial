@@ -48,6 +48,12 @@ The methods we compare fall into three families:
 The first two families let us compare the CNN and the ViT with *the same* method; the third gives
 each model its "native" explanation.
 
+%% md
+![three families of attribution methods](figures/06_attribution_families.png)
+
+*Figure 6.1. The three families of attribution methods, each with its real map for the same validation image (CNN gradient, CNN occlusion, CNN Grad-CAM, ViT rollout). Our own layout; the grouping is the one in the table above.*
+
+%% md
 ## 6.2 Images and predictions
 
 We use twelve fixed validation images: the first image of each class in the validation split, plus
@@ -140,6 +146,11 @@ Every unit of logit difference is assigned to some input value. We approximate t
 Riemann sum over 32 points and check completeness numerically. All three methods treat the model as a
 black box with gradients, so they apply to the CNN and the ViT alike.
 
+%% md
+<img src="figures/06_integrated_gradients.gif" alt="Integrated Gradients animation" width="900">
+
+*Figure 6.2. Integrated Gradients for the CNN, step by step: the input is scaled from black (alpha = 0) to the image (alpha = 1), and the gradient at each point, multiplied by the step, is added to the attribution. At the end the sum equals f(x) - f(black) (completeness). Design adapted from Sturmfels, Lundberg & Lee, "Visualizing the Impact of Feature Attribution Baselines", Distill 2020.*
+
 %% code
 #@save
 def input_gradients(model: nn.Module, x: torch.Tensor, target: int) -> torch.Tensor:
@@ -188,6 +199,49 @@ for name, m in models.items():
     print(f"{name}: sum of IG attributions {attr.sum().item():8.4f} | "
           f"f(x) - f(black) {diff.item():8.4f}")
 
+%% code
+# Interactive: walk along the Integrated Gradients path (choose a model and an image, move alpha).
+import ipywidgets as widgets
+
+_ig_cache = {}
+
+
+def _ig_path(name: str, i: int, steps: int = 32):
+    """Path points alpha, cumulative attribution maps [steps,H,W] and logits along the path."""
+    if (name, i) not in _ig_cache:
+        m, x, c = models[name], images[i:i + 1], int(preds[name][i])
+        alphas = (torch.arange(steps, device=x.device, dtype=x.dtype) + 0.5) / steps
+        path = alphas.view(-1, 1, 1, 1) * x                    # black baseline
+        contrib = (x[0] * input_gradients(m, path, c) / steps).sum(1).cpu()
+        with torch.no_grad():
+            f = m(path)[:, c].cpu()
+        _ig_cache[(name, i)] = (alphas.cpu(), contrib.cumsum(0), f)
+    return _ig_cache[(name, i)]
+
+
+def show_ig_step(model: str = "cnn", image: int = 0, step: int = 31) -> None:
+    alphas, cum, f = _ig_path(model, image)
+    v = cum[-1].abs().flatten().quantile(0.99).item()
+    fig, axes = plt.subplots(1, 3, figsize=(11, 3.2))
+    axes[0].imshow((alphas[step] * images[image].cpu()).permute(1, 2, 0).clamp(0, 1))
+    axes[0].set_title(f"input on the path, alpha = {alphas[step]:.2f}", fontsize=9)
+    axes[1].plot(alphas, f)
+    axes[1].plot(alphas[step], f[step], "o", color="C3")
+    axes[1].set(xlabel="alpha", ylabel=f"logit ({CIFAR10_CLASSES[int(preds[model][image])]})")
+    axes[2].imshow(cum[step], cmap="RdBu_r", vmin=-v, vmax=v)
+    axes[2].set_title(f"attribution so far (sum {cum[step].sum():.2f} of {cum[-1].sum():.2f})", fontsize=9)
+    for ax in (axes[0], axes[2]):
+        ax.axis("off")
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_ig_step,
+                 model=widgets.Dropdown(options=[("CNN", "cnn"), ("ViT", "vit_p4")], description="model"),
+                 image=widgets.IntSlider(value=0, min=0, max=11, description="image"),
+                 step=widgets.IntSlider(value=31, min=0, max=31, description="step"));
+
 %% md
 The sum of the attributions matches the logit difference closely; the small remainder is the error of
 the 64-point Riemann sum. Now the maps for both models.
@@ -223,6 +277,11 @@ all squares that cover each pixel. The method needs only forward passes, so it i
 for any model. Its limits: the result depends on the size and colour of the square, a grey square is
 itself an unusual input (the model may react to the square, not to the missing content), and it
 misses evidence that is spread out redundantly (occluding one of two cues changes little).
+
+%% md
+![occlusion sensitivity](figures/06_occlusion.png)
+
+*Figure 6.3. Occlusion for the CNN on its least confident correctly classified example: the grey square at three of its 49 positions, the resulting probability, and the map of mean drops. Design adapted from Zeiler & Fergus (2014), Fig. 7.*
 
 %% code
 #@save
@@ -285,6 +344,11 @@ the chosen feature maps, the gradient generalizes this weighting.
 
 **Resolution.** The map can only be as fine as the feature maps: $8\times8$ for block 3 of our CNN,
 $16\times16$ for block 2. Earlier layers give sharper but less class-specific maps.
+
+%% md
+![Grad-CAM pipeline](figures/06_gradcam_pipeline.png)
+
+*Figure 6.4. Grad-CAM with the real tensors of SmallCNN. Forward: feature maps of block 3 (256 x 8 x 8). Backward: gradients of the class logit, averaged per map into weights alpha_k; the weighted sum of the maps, after ReLU and upsampling, is the Grad-CAM map. Design adapted from Selvaraju et al. (2017), Fig. 2.*
 
 %% code
 #@save
@@ -430,6 +494,11 @@ weight), the MLPs, the LayerNorms, the relative size of the residual and attenti
 "+I" is an assumption that both are equally important), and the classifier head. Consequently it is
 **not class-specific**: the map is the same whichever class we ask about. Gradient-weighted variants
 (e.g. Chefer et al., 2021) address some of these points.
+
+%% md
+![attention rollout pipeline](figures/06_attention_rollout.png)
+
+*Figure 6.5. Attention rollout with the real attention of SmallViT for one image: the head-averaged 65 x 65 attention of each block, the product of the four identity-corrected matrices, and its class-token row reshaped to the 8 x 8 patch grid. Design adapted from Abnar & Zuidema (2020) and J. Gildenblat's vit-explain.*
 
 %% code
 #@save
@@ -679,6 +748,11 @@ correlation with the trained model's maps. For the CNN we follow Grad-CAM and th
 the ViT, rollout and the gradient map. The class explained is always the class the *trained* model
 predicted.
 
+%% md
+![cascading randomization](figures/06_cascading_randomization.png)
+
+*Figure 6.6. Cascading randomization of SmallCNN (orange = re-initialized), with the validation accuracy (1,000 images) and the Grad-CAM map of the same image at every step. Design adapted from Adebayo et al. (2018), Fig. 2.*
+
 %% code
 CASCADE = {
     "cnn": ["head", "features.block3", "features.block2", "features.block1"],
@@ -721,6 +795,44 @@ for ax, (name, res) in zip(axes, cascades.items()):
     ax.set_title("CNN" if name == "cnn" else "ViT (p=4)")
     ax.legend(fontsize=7)
 fig.tight_layout()
+
+%% code
+# Interactive: randomize the top k parts of a model (head first) and watch its maps change.
+import ipywidgets as widgets
+
+_cascade_models = {}
+
+
+def _cascade(name: str) -> list:
+    """The trained model followed by its cumulatively randomized copies (as in CASCADE)."""
+    if name not in _cascade_models:
+        ms, m = [models[name]], models[name]
+        for s, step in enumerate(CASCADE[name], start=1):
+            m = randomize_module(m, step, seed=s)
+            ms.append(m)
+        _cascade_models[name] = ms
+    return _cascade_models[name]
+
+
+def show_cascade(model: str = "cnn", k: int = 0) -> None:
+    ms = _cascade(model)
+    k = min(k, len(ms) - 1)
+    m = ms[k]
+    tgt = [int(preds[model][i]) for i in range(6)]
+    if model == "cnn":
+        maps, label = [grad_cam(m, images[i:i + 1], tgt[i])[0] for i in range(6)], "Grad-CAM"
+    else:
+        maps, label = [attention_rollout(m, images[i:i + 1])[0] for i in range(6)], "rollout"
+    show_maps(images[:6], {label: maps}, titles[:6], scale=1.8)
+    plt.suptitle("trained" if k == 0 else "randomized: " + ", ".join(CASCADE[model][:k]), fontsize=9)
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_cascade,
+                 model=widgets.Dropdown(options=[("CNN (Grad-CAM)", "cnn"), ("ViT (rollout)", "vit_p4")],
+                                        description="model"),
+                 k=widgets.IntSlider(value=0, min=0, max=6, description="randomized"));
 
 %% md
 The dashed line shows the accuracy of the partly randomized model. Randomizing the head alone sends
@@ -781,6 +893,11 @@ invertible linear maps, which would make every pair of wide layers look identica
 ($192\times8\times8$), the output of each of the four blocks, and the final LayerNorm, each using all
 65 tokens (class token and patches) flattened. We use 1,000 validation images; the activations are
 stored in half precision and the Gram matrices computed in double precision.
+
+%% md
+![CKA definition](figures/06_cka.png)
+
+*Figure 6.7. CKA in pictures: centred Gram matrices of 24 test images (6 per class) for CNN block 3 and ViT block 3, and their element-wise product, whose sum is the HSIC. Shuffling the image order of one layer lowers the CKA. Design adapted from Kornblith et al. (2019) and Raghu et al. (2021).*
 
 %% code
 #@save

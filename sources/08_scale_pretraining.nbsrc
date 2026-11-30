@@ -32,6 +32,12 @@ downstream tasks:
 | ImageNet-21k | 14M | 21k |
 | JFT-300M (Google-internal) | 303M | 18k |
 
+%% md
+![dataset sizes on a log scale](figures/08_dataset_ladder.png)
+
+*Figure 8.1. Training-set sizes on one logarithmic axis: the CIFAR-10 subsets of our own experiment (§8.4) and the three pre-training datasets of the ViT paper. Our own design.*
+
+%% md
 Two experiments in Section 4.3 ("Pre-training data requirements") address the question *how much data
 does a ViT need?*
 
@@ -112,6 +118,12 @@ invariances to the *data* rather than to the architecture. Steiner et al. (2022)
 a good combination of augmentation and regularization has about the same effect as ten times more
 pre-training data.
 
+%% md
+![inductive bias as a prior, schematic](figures/08_inductive_bias_prior.png)
+
+*Figure 8.2. Schematic (no data): an architecture restricts the functions a model can represent. With few images many functions in the ViT's large class fit the data; with many images the data pin down the true function, and the CNN's small class can become the limit. Our own design.*
+
+%% md
 ## 8.3 Confounders: what else changes along the x-axis?
 
 The interpretation above is plausible, but the experiments do not isolate inductive bias. When
@@ -219,6 +231,29 @@ for ax in axes:
 fig.tight_layout()
 scaling_table.round(4)
 
+%% code
+# Interactive: move along the training-set sizes and compare the two models at each measured size.
+import ipywidgets as widgets
+
+
+def show_size(n: int = sizes[-1]) -> None:
+    i = sizes.index(n)
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.4), gridspec_kw={"width_ratios": [1.6, 1]})
+    axes[0].plot(sizes, acc["cnn"], "o-", label="SmallCNN")
+    axes[0].plot(sizes, acc["vit_p4"], "s-", label="SmallViT (p=4)")
+    axes[0].axvline(n, color="gray", ls=":")
+    axes[0].set(xscale="log", xlabel="training images (log scale)", ylabel="validation accuracy")
+    axes[0].minorticks_off()
+    axes[0].legend(fontsize=8)
+    axes[1].bar(["SmallCNN", "SmallViT"], [acc["cnn"][i], acc["vit_p4"][i]], color=["C0", "C1"])
+    axes[1].set(ylim=(0, 1), title=f"{n:,} images: CNN - ViT = {acc['cnn'][i] - acc['vit_p4'][i]:+.3f}")
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_size, n=widgets.SelectionSlider(options=sizes, value=sizes[-1], description="images"));
+
 %% md
 Both models improve steadily with more data, but at very different rates. From 2,500 to 45,000 images
 the CNN goes from 68.3% to 90.1% validation accuracy (+21.7 points), the ViT from 45.2% to 79.7%
@@ -241,6 +276,11 @@ To separate "more images" from "more training", we repeat the $n = 5{,}000$ runs
 epochs scaled up so that the number of optimizer steps equals that of the full 45k runs:
 $30 \cdot 45{,}000 / 5{,}000 = 270$ epochs, with the warm-up also scaled to the same number of steps
 (18 epochs). Each of these runs costs about as much as a full baseline run.
+
+%% md
+![more steps versus more data](figures/08_data_vs_steps.png)
+
+*Figure 8.3. The three training budgets compared in this section (left: optimizer steps, with the share of distinct images relative to 45k) and the validation accuracies they reach (right; numbers from the runs below). Our own design.*
 
 %% code
 #@save
@@ -292,6 +332,12 @@ The ViT paper never trains ViTs from scratch on a small dataset: it pre-trains o
   (196 tokens plus the class token), 12 blocks of width 768. The `IMAGENET1K_V1` weights were trained
   on ImageNet-1k with a DeiT-style recipe.
 
+%% md
+<img src="figures/third_party/d2l/finetune.png" alt="fine-tuning schematic from d2l" width="520">
+
+*Figure 8.4. Fine-tuning: copy all layers of a model pre-trained on a large source dataset except its output layer, add a new output layer for the target classes, and train on the target data. Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, section "Fine-Tuning" (https://d2l.ai/chapter_computer-vision/fine-tuning.html), licensed CC BY-SA 4.0; converted from SVG to PNG, otherwise unchanged.*
+
+%% md
 **Why we import these two models.** Everywhere else in the tutorial the models are built from scratch
 so that every line can be read. Pre-trained weights, however, are tied to the exact module structure
 and parameter names of the implementation that produced them, so using them means using that
@@ -305,6 +351,11 @@ images bilinearly to $224\times224$ and normalizes them as its first operations,
 our own models start with `Normalize`. Upsampling adds no information: the fine-tuned models still
 see only $32\times32$ worth of detail, spread over $224\times224$ pixels. The 1000-class ImageNet head
 is replaced by a freshly initialized 10-class linear layer.
+
+%% md
+![what the pre-trained models see](figures/08_resolution.png)
+
+*Figure 8.5. What the pre-trained models see: the 32 x 32 CIFAR image is upsampled to 224 x 224 inside the wrapper; ViT-B/16 cuts it into 196 patches of 16 x 16 pixels (about 2.3 x 2.3 original pixels each), and ResNet-18's last feature map is 7 x 7. Our own design.*
 
 %% code
 #@save
@@ -445,6 +496,11 @@ classifier on its features, measuring how much task-relevant information the rep
 contains. We do this with the ImageNet weights (no CIFAR-10 fine-tuning): extract the penultimate
 features of all training and validation images once, standardize them, and fit a multinomial logistic
 regression (a single `nn.Linear` trained with cross-entropy and a little weight decay).
+
+%% md
+![linear probe versus fine-tuning](figures/08_transfer.png)
+
+*Figure 8.6. Linear probe (frozen backbone, only a new linear head is trained) versus full fine-tuning (every weight is updated), with the validation accuracies measured in this notebook. Design adapted from Kumar et al. (2022), "Fine-Tuning can Distort Pretrained Features", Fig. 1.*
 
 %% code
 #@save

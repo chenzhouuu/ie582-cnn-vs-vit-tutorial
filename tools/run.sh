@@ -3,5 +3,5 @@
 set -euo pipefail
 for nb in "$@"; do
   echo "== $nb"
-  jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 "$nb" 2>&1 | grep -v -E "frozen modules|PYDEVD|^0.00s" || true
+  IE582_HEADLESS=1 jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=${CELL_TIMEOUT:-1200} "$nb" 2>&1 | grep -v -E "frozen modules|PYDEVD|^0.00s" || true
 done

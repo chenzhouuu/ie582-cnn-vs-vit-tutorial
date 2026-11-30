@@ -130,6 +130,30 @@ def build_transform(augment: str = "none") -> transforms.Compose:
     return transforms.Compose(steps)
 
 # ---- from 00_setup_data.ipynb ----
+def interact(fn: Callable, **controls):
+    """``ipywidgets.interact`` for the "# Interactive" cells of this tutorial.
+
+    When the notebooks are executed without a browser (tools/run.sh sets IE582_HEADLESS=1),
+    widgets cannot be used; ``fn`` is then called once with each control's starting value,
+    so the saved notebook shows a static figure instead of an empty widget area."""
+    if os.environ.get("IE582_HEADLESS") != "1":
+        import ipywidgets
+        return ipywidgets.interact(fn, **controls)
+    import inspect
+    params = inspect.signature(fn).parameters
+    kwargs = {}
+    for name, ctl in controls.items():
+        if hasattr(ctl, "value"):                       # a widget
+            kwargs[name] = ctl.value
+        elif name in params and params[name].default is not inspect.Parameter.empty:
+            kwargs[name] = params[name].default         # abbreviation, e.g. (0, 10)
+        elif isinstance(ctl, (list, tuple)) and ctl and isinstance(ctl[0], str):
+            kwargs[name] = ctl[0]                       # dropdown options
+        else:
+            kwargs[name] = ctl
+    return fn(**kwargs)
+
+# ---- from 00_setup_data.ipynb ----
 def _seed_worker(worker_id: int) -> None:
     seed = torch.initial_seed() % 2 ** 32
     np.random.seed(seed)

@@ -122,6 +122,11 @@ per-channel mean and dividing by the standard deviation) happens *inside* each m
 layer. This matters later: when we shift an image and fill the empty columns with black, "black"
 then really means pixel value 0.
 
+%% md
+![An image as a tensor and a mini-batch](figures/00_tensor_layout.png)
+
+*Figure 0.1. A colour image is a tensor of shape [3, 32, 32]: one 32 x 32 grid of values per colour channel. A mini-batch stacks 128 of them into [128, 3, 32, 32].*
+
 %% code
 #@save
 DATA_ROOT = Path("data")
@@ -206,6 +211,11 @@ CIFAR-10 has no official validation split, so we hold out 5,000 of the 50,000 tr
 fixed random permutation so that every experiment in the tutorial uses *exactly* the same split.
 We print a short hash of the validation indices; equal hashes mean equal splits.
 
+%% md
+![Training, validation and test split](figures/00_split.png)
+
+*Figure 0.2. The splits used throughout the tutorial, drawn to scale. The validation images come out of the official training set; the test set stays locked until the end.*
+
 %% code
 #@save
 N_TRAIN, N_VAL = 45_000, 5_000
@@ -244,6 +254,11 @@ cat; a cat moved a few pixels is still a cat. We use the standard CIFAR recipe (
 Augmentation is applied only to training images and is re-sampled every time an image is loaded, so
 the model rarely sees exactly the same input twice. Validation and test images are never augmented.
 
+%% md
+![Random crop with padding and horizontal flip](figures/00_augmentation.png)
+
+*Figure 0.3. Crop-and-flip augmentation on one training image: pad to 40 x 40 with black pixels, cut a random 32 x 32 window, flip it left-right half of the time. Design adapted from Dive into Deep Learning, §14.1, and Prince, Understanding Deep Learning, Fig. 9.13.*
+
 %% code
 #@save
 AUGMENTATIONS = ("crop-flip", "flip", "none")
@@ -271,6 +286,64 @@ for i in idx:
     rows.extend(aug_ds[i][0] for _ in range(7))        # seven random augmentations
 show_images(rows, (["original"] + [f"aug {k}" for k in range(1, 8)]) * 4, ncols=8);
 
+%% code
+#@save
+def interact(fn: Callable, **controls):
+    """``ipywidgets.interact`` for the "# Interactive" cells of this tutorial.
+
+    When the notebooks are executed without a browser (tools/run.sh sets IE582_HEADLESS=1),
+    widgets cannot be used; ``fn`` is then called once with each control's starting value,
+    so the saved notebook shows a static figure instead of an empty widget area."""
+    if os.environ.get("IE582_HEADLESS") != "1":
+        import ipywidgets
+        return ipywidgets.interact(fn, **controls)
+    import inspect
+    params = inspect.signature(fn).parameters
+    kwargs = {}
+    for name, ctl in controls.items():
+        if hasattr(ctl, "value"):                       # a widget
+            kwargs[name] = ctl.value
+        elif name in params and params[name].default is not inspect.Parameter.empty:
+            kwargs[name] = params[name].default         # abbreviation, e.g. (0, 10)
+        elif isinstance(ctl, (list, tuple)) and ctl and isinstance(ctl[0], str):
+            kwargs[name] = ctl[0]                       # dropdown options
+        else:
+            kwargs[name] = ctl
+    return fn(**kwargs)
+
+%% code
+# Interactive: draw new random augmentations of one image (click the button).
+import ipywidgets as widgets
+from IPython.display import display
+
+_aug_ds = load_cifar10(train=True, transform=build_transform("crop-flip"))
+_aug_out = widgets.Output()
+_aug_index = widgets.BoundedIntText(value=12, min=0, max=49_999, description="image #")
+_aug_button = widgets.Button(description="Re-sample", icon="refresh")
+
+
+def _draw_augmentations(_=None):
+    with _aug_out:
+        _aug_out.clear_output(wait=True)
+        i = _aug_index.value
+        imgs = [load_cifar10(train=True)[i][0]] + [_aug_ds[i][0] for _ in range(15)]
+        fig = show_images(imgs, ["original"] + [f"sample {k}" for k in range(1, 16)], ncols=8, scale=1.4)
+        plt.show()
+        plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+if os.environ.get("IE582_HEADLESS") == "1":     # executed without a browser: static figure
+    i = _aug_index.value
+    show_images([load_cifar10(train=True)[i][0]] + [_aug_ds[i][0] for _ in range(15)],
+                ["original"] + [f"sample {k}" for k in range(1, 16)], ncols=8, scale=1.4)
+    plt.show()
+    plt.close("all")
+else:
+    _aug_button.on_click(_draw_augmentations)
+    _aug_index.observe(_draw_augmentations, names="value")
+    display(widgets.HBox([_aug_index, _aug_button]), _aug_out)
+    _draw_augmentations()
+
 %% md
 Look at the black bands along some borders: they come from the zero padding. Each augmented image is
 a slightly translated (and sometimes mirrored) copy of the original. We will remember this when we
@@ -290,6 +363,11 @@ batches in background worker processes. We build three training-time loaders:
 
 `make_eval_loader("val" | "test")` returns a fixed-order loader, so the $i$-th image always has the
 same position; later notebooks use that position as a per-image random seed.
+
+%% md
+![The four data loaders](figures/00_loaders.png)
+
+*Figure 0.4. Where each loader's images come from, what is done to them, and what they are used for.*
 
 %% code
 #@save
@@ -360,6 +438,11 @@ Gradient-based training behaves better when inputs are centred and have comparab
 channels. We therefore start both models with a fixed (non-trainable) layer that computes
 $(x_c - \mu_c)/\sigma_c$ per channel $c$. Registering $\mu$ and $\sigma$ as *buffers* means they move
 to the GPU with the model and are saved in checkpoints, but the optimizer never changes them.
+
+%% md
+![Normalization as the first layer of the model](figures/00_normalize.png)
+
+*Figure 0.5. The data pipeline keeps raw pixels in [0, 1] (so a black pixel is exactly 0); the model's first layer standardizes each channel. Right: pixel histograms of 16 images before and after standardization.*
 
 %% code
 #@save

@@ -52,6 +52,11 @@ These two assumptions are the **inductive bias** of a CNN: knowledge built into 
 rather than learned from data. Much of this tutorial is about what that bias buys and what it costs,
 compared with a Vision Transformer, which assumes much less.
 
+%% md
+![From a dense layer to a convolution](figures/01_mlp_vs_conv.png)
+
+*Figure 1.1. Left: weight matrices of a layer mapping 8 inputs to 8 outputs (one colour = one free weight, white = zero). Weight sharing makes every diagonal constant; locality keeps only the diagonals near the middle, which is exactly a convolution with a kernel of size 3. Right: weight counts on a real image. Design adapted from Dive into Deep Learning, §6.1, and Prince, Understanding Deep Learning, Fig. 10.4.*
+
 %% code
 mlp_params = 3072 * 3072 + 3072
 conv_params = 3 * 3 * 3 * 64 + 64
@@ -69,6 +74,15 @@ $n_h \times n_w$ and kernel $k_h \times k_w$, the output has size
 $(n_h - k_h + 1) \times (n_w - k_w + 1)$.
 
 The function below is the `corr2d` of d2l §7.2 (code under the MIT-0 license).
+
+%% md
+![Two-dimensional cross-correlation](figures/third_party/d2l/correlation.png)
+
+*Figure 1.2. Cross-correlation: the shaded output 19 = 0·0 + 1·1 + 3·2 + 4·3.* *Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, d2l.ai (CC BY-SA 4.0).*
+
+<img src="figures/01_cross_correlation.gif" width="640" alt="sliding window animation">
+
+*Figure 1.3. The kernel slides over the input; each position produces one output value (the arithmetic for the current position is written underneath).*
 
 %% code
 #@save
@@ -147,6 +161,20 @@ $$
 A layer with kernel $p\times p$ and stride $p$ visits non-overlapping $p \times p$ tiles: we will
 meet exactly this layer again as the *patch embedding* of the Vision Transformer (Notebook 03).
 
+%% md
+<table><tr>
+<td><img src="figures/third_party/conv_arithmetic/no_padding_no_strides.gif" width="190"><br><small>no padding, stride 1</small></td>
+<td><img src="figures/third_party/conv_arithmetic/same_padding_no_strides.gif" width="190"><br><small>padding 1, stride 1 ("same")</small></td>
+<td><img src="figures/third_party/conv_arithmetic/no_padding_strides.gif" width="190"><br><small>no padding, stride 2</small></td>
+<td><img src="figures/third_party/conv_arithmetic/padding_strides.gif" width="190"><br><small>padding 1, stride 2</small></td>
+</tr></table>
+
+*Figure 1.4. A 3 x 3 kernel (the shaded window on the blue input, below) producing the output (green, above) with different padding (dashed cells) and stride.* *Source: V. Dumoulin, F. Visin, A guide to convolution arithmetic for deep learning, github.com/vdumoulin/conv_arithmetic (MIT License).*
+
+![Output sizes of three layers used in this tutorial](figures/01_output_size.png)
+
+*Figure 1.5. The output-size formula for the three strided or padded layers of our two models: a SmallCNN convolution keeps 32 x 32, max pooling halves it, and the ViT's patch embedding (kernel = stride = 4) gives 8 x 8 tokens.*
+
 %% code
 #@save
 def conv_output_size(n: int, k: int, p: int = 0, s: int = 1) -> int:
@@ -159,6 +187,41 @@ for k, p, s in [(3, 0, 1), (3, 1, 1), (5, 2, 1), (3, 1, 2), (4, 0, 4), (8, 0, 8)
     y = nn.Conv2d(1, 1, kernel_size=k, padding=p, stride=s)(x)
     print(f"kernel {k}, padding {p}, stride {s}: output {tuple(y.shape[-2:])}, "
           f"formula {conv_output_size(32, k, p, s)}")
+
+%% code
+# Interactive: output-size calculator. Move the sliders and watch the grids.
+from ipywidgets import IntSlider
+
+
+def show_conv_grid(n=8, k=3, p=1, s=1):
+    if k > n + 2 * p:
+        print("kernel larger than the padded input")
+        return
+    n_out = conv_output_size(n, k, p, s)
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4.2), gridspec_kw={"width_ratios": [n + 2 * p, max(n_out, 1)]})
+    for ax, size in zip(axes, [n + 2 * p, n_out]):
+        ax.set_xlim(0, size)
+        ax.set_ylim(size, 0)
+        ax.set_aspect("equal")
+        ax.set_xticks(range(size + 1))
+        ax.set_yticks(range(size + 1))
+        ax.grid(True, color="gray", lw=0.6)
+        ax.tick_params(labelbottom=False, labelleft=False, length=0)
+    axes[0].add_patch(plt.Rectangle((0, 0), n + 2 * p, n + 2 * p, color="#BBBBBB"))
+    axes[0].add_patch(plt.Rectangle((p, p), n, n, color="#DCEBF7"))
+    for j in range(min(n_out, 3)):     # the first three window positions along the top row
+        axes[0].add_patch(plt.Rectangle((j * s, 0), k, k, fill=False, ec="#D55E00", lw=2.5 - 0.6 * j))
+    axes[1].add_patch(plt.Rectangle((0, 0), n_out, n_out, color="#D4EFE6"))
+    axes[1].add_patch(plt.Rectangle((0, 0), min(n_out, 3), 1, color="#D55E00", alpha=0.6))
+    axes[0].set_title(f"input {n}x{n} + padding {p} (grey)")
+    axes[1].set_title(f"output {n_out}x{n_out}")
+    fig.suptitle(f"n_out = floor((n + 2p - k) / s) + 1 = floor(({n} + {2 * p} - {k}) / {s}) + 1 = {n_out}")
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_conv_grid, n=IntSlider(8, 3, 16), k=IntSlider(3, 1, 7), p=IntSlider(1, 0, 3),
+         s=IntSlider(1, 1, 4));
 
 %% md
 ## 1.4 Multiple input and output channels
@@ -174,6 +237,15 @@ $$
 Parameters: $c_o (c_i k_h k_w + 1)$. Multiply–accumulate operations (MACs):
 $c_o c_i k_h k_w \cdot h_\text{out} w_\text{out}$. A $1\times1$ convolution mixes channels at
 each pixel independently: it is a fully connected layer applied to every pixel, with shared weights.
+
+%% md
+![Convolution with two input channels](figures/third_party/d2l/conv-multi-in.png)
+
+*Figure 1.6. With several input channels, each channel is cross-correlated with its own kernel slice and the results are summed into one output channel.* *Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, d2l.ai (CC BY-SA 4.0).*
+
+![A 1 x 1 convolution](figures/third_party/d2l/conv-1x1.png)
+
+*Figure 1.7. A 1 x 1 convolution with 3 input and 2 output channels: a linear layer applied to the channel vector of every pixel.* *Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, d2l.ai (CC BY-SA 4.0).*
 
 %% code
 def corr2d_multi_in_out(X: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
@@ -195,6 +267,11 @@ A pooling layer summarizes each window with a fixed function, the maximum or the
 parameters. A $2\times2$ pooling with stride 2 halves the resolution, which (i) reduces computation
 in later layers and (ii) lets later kernels see a larger part of the image. Max pooling also makes
 the output insensitive to *small* shifts inside a window, but, as we test next, not to every shift.
+
+%% md
+![Max and average pooling](figures/01_pooling.png)
+
+*Figure 1.8. 2 x 2 pooling with stride 2 on the example below: each output summarizes one coloured window. Design adapted from Prince, Understanding Deep Learning, Fig. 10.11.*
 
 %% code
 X = torch.tensor([[1.0, 2, 0, 0], [3, 4, 0, 1], [0, 0, 5, 6], [1, 0, 7, 8]])
@@ -221,6 +298,15 @@ approximately inherits this property:
 We measure this on random convolutional layers with circular shifts (`torch.roll`), so that border
 effects are excluded and only the effect of the layer type remains.
 
+%% md
+![Equivariance of feature maps, invariance of the prediction](figures/01_equivariance.png)
+
+*Figure 1.9. The trained SmallCNN (from Notebook 04) on a test image and on the same image shifted 4 pixels to the right (circularly). The block-1 feature map moves with the image (equivariance; the dashed line marks the same content); the prediction stays "horse" and the probabilities change only a little (approximate invariance). Design adapted from Bishop & Bishop, Deep Learning, Fig. 9.2, and Prince, Understanding Deep Learning, Fig. 10.1.*
+
+<img src="figures/01_shift.gif" width="720" alt="shifting the input">
+
+*Figure 1.10. The same experiment as an animation, for shifts of 0 to 8 pixels.*
+
 %% code
 def equivariance_error(f, x: torch.Tensor, shift: int, out_shift: int) -> float:
     """Relative error between f(shift(x)) and shift(f(x)), with circular shifts along width."""
@@ -239,6 +325,44 @@ with torch.no_grad():
         e2 = equivariance_error(conv_pool, x, s, s // 2) if s % 2 == 0 else \
              equivariance_error(conv_pool, x, s, round(s / 2))
         print(f"shift {s} px: conv error {e1:.2e} | conv+maxpool(2) error {e2:.3f}")
+
+%% code
+# Interactive: shift a test image and watch a block-1 feature map and the class
+# probabilities of the trained SmallCNN (downloaded from the release if needed).
+from ipywidgets import IntSlider, Dropdown
+
+try:
+    _cnn = load_model("cnn").cpu().eval()
+except (OSError, urllib.error.URLError):
+    _cnn = train_or_load("cnn", BASELINES["cnn"], quick=QUICK).cpu().eval()
+_test = load_cifar10(train=False)
+
+
+def show_shift(index=13, shift=4, mode="circular", channel=27):
+    x = _test[index][0][None]
+    x = torch.roll(x, shift, dims=-1) if mode == "circular" else F.pad(x, (shift, 0))[..., :32]
+    with torch.no_grad():
+        fmap = _cnn.features.block1(_cnn.normalize(x))[0, channel]
+        prob = _cnn(x).softmax(-1)[0]
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.4), gridspec_kw={"width_ratios": [1, 1, 1.4]})
+    axes[0].imshow(x[0].permute(1, 2, 0).clamp(0, 1))
+    axes[0].set_title(f"input shifted {shift} px ({mode})")
+    axes[1].imshow(fmap, cmap="magma")
+    axes[1].set_title(f"block-1 feature map, channel {channel}")
+    for a in axes[:2]:
+        a.axis("off")
+    axes[2].barh(CIFAR10_CLASSES, prob, color="#D55E00")
+    axes[2].invert_yaxis()
+    axes[2].set_xlim(0, 1)
+    axes[2].set_title(f"true: {CIFAR10_CLASSES[_test[index][1]]} | predicted: "
+                      f"{CIFAR10_CLASSES[int(prob.argmax())]} ({prob.max():.2f})")
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_shift, index=IntSlider(13, 0, 199), shift=IntSlider(4, 0, 8),
+         mode=Dropdown(options=["circular", "zero fill"]), channel=IntSlider(27, 0, 63));
 
 %% md
 The stride-1 convolution is exactly equivariant (error at floating-point precision) for every
@@ -262,6 +386,11 @@ Stacking small kernels grows the receptive field linearly, and pooling multiplie
 how a CNN goes from edges to object parts to objects while every individual layer stays local. The
 *theoretical* receptive field is an upper bound; the *effective* one, where the input actually
 matters, is much smaller and roughly Gaussian (Luo et al., 2016). We measure it in Notebook 05.
+
+%% md
+![Receptive field growth in the SmallCNN](figures/01_receptive_field.png)
+
+*Figure 1.11. Left: every unit that can influence one block-3 unit (orange), traced down through the layers; stacking 3 x 3 convolutions widens the cone by 2 units per layer, pooling doubles the step. Right: the theoretical receptive field after each layer on a 32 x 32 image. Design adapted from Bishop & Bishop, Deep Learning, Fig. 10.9, and Araujo et al., Computing receptive fields of CNNs, Distill (2019).*
 
 %% code
 #@save
@@ -306,6 +435,11 @@ dimensions, separately for each channel. The layer behaves differently in the tw
 This train/eval difference is real and will matter in Notebook 04, where training accuracy is
 measured in train mode. Below we implement batch normalization by hand and check it against
 `nn.BatchNorm2d` in both modes.
+
+%% md
+![Which values BatchNorm and LayerNorm normalize together](figures/01_bn_ln.png)
+
+*Figure 1.12. Each cube is a batch of activations; the coloured cells share one mean and variance. BatchNorm (in the SmallCNN) pools one channel over all images and positions; LayerNorm (in the SmallViT, Notebook 02) pools the features of one token of one image. Design adapted from Wu & He, Group Normalization (ECCV 2018), Fig. 2.*
 
 %% code
 def batch_norm_manual(x, gamma, beta, running_mean, running_var, training, momentum=0.1, eps=1e-5):
@@ -360,6 +494,15 @@ classifier treat every position alike.
 Models are created through a small **registry**: each model class registers itself under a name, and
 `build_model(name, **kwargs)` constructs it. Training code (Notebook 04) only ever deals with names
 and keyword arguments, so adding a new architecture never requires changing the training loop.
+
+%% md
+![The SmallCNN architecture](figures/01_smallcnn.png)
+
+*Figure 1.13. The SmallCNN: each slab is a feature map (height = spatial size, width = number of channels on a log scale). Parameter counts and receptive fields are those printed below. Design adapted from Bishop & Bishop, Deep Learning, Fig. 10.10.*
+
+![VGG blocks](figures/third_party/d2l/vgg.png)
+
+*Figure 1.14. For comparison: AlexNet and VGG, the network family our SmallCNN imitates, built from repeated blocks of 3 x 3 convolutions followed by pooling.* *Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, d2l.ai (CC BY-SA 4.0).*
 
 %% code
 #@save

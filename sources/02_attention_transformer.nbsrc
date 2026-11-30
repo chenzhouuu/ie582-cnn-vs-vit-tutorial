@@ -35,6 +35,15 @@ $f(x)$ as an average of training targets $y_i$, weighted by how close $x$ is to 
 $x_i$; with a Gaussian kernel the score is $a(x, x_i) = -\tfrac{1}{2}(x - x_i)^2 / h^2$. Queries are
 test inputs, keys are training inputs, values are training targets (d2l §11.2).
 
+%% md
+![hard vs soft lookup](figures/02_dict_lookup.png)
+
+*Figure 2.1. A dictionary returns the value of the one matching key; attention returns a softmax-weighted average of all values. Design adapted from d2l (Fig. 10.1.1).*
+
+<img src="figures/third_party/d2l/qkv.png" alt="d2l attention pooling" width="520">
+
+*Attention pooling: the query is compared with every key, and the resulting weights combine the values. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+
 %% code
 torch.manual_seed(0)
 x_train, _ = torch.sort(torch.rand(50) * 5)
@@ -59,6 +68,40 @@ points only (low bias, high variance), large $h$ averages broadly (smooth, biase
 nothing is fixed: queries, keys and values are all *learned* linear projections of the input, so the
 network decides what "similar" means.
 
+<img src="figures/02_nadaraya_watson.gif" alt="Nadaraya-Watson animation" width="560">
+
+*Figure 2.2. Nadaraya-Watson regression as attention: as the query (red line) moves, the weights (bottom panel and dot sizes) follow the nearby keys and trace out the estimate.*
+
+%% code
+# Interactive: change the bandwidth h and the query position; the dots' size is the
+# attention weight each training point receives from the query (uses the data above).
+import ipywidgets as widgets
+
+
+def nadaraya_watson_demo(h=0.3, query=2.5):
+    weights = (-0.5 * ((x_test[:, None] - x_train[None, :]) / h) ** 2).softmax(dim=1)
+    wq = (-0.5 * ((query - x_train) / h) ** 2).softmax(dim=0)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 3.4))
+    a1.plot(x_test, f(x_test), "k--", lw=1, label="truth")
+    a1.plot(x_test, weights @ y_train, "C0", label="attention estimate")
+    a1.scatter(x_train, y_train, s=8 + 400 * wq, color="C1", alpha=0.7, label="data")
+    a1.axvline(query, color="C3", lw=1)
+    a1.set_title(f"h = {h:.2f}: estimate at the query = {float(wq @ y_train):.2f}")
+    a1.legend(fontsize=8)
+    a2.imshow(weights, aspect="auto", cmap="Reds", extent=[0, 5, 5, 0])
+    a2.axhline(query, color="C3", lw=1)
+    a2.set(xlabel="key (training input)", ylabel="query (test input)",
+           title="attention weights (each row sums to 1)")
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(nadaraya_watson_demo,
+                 h=widgets.FloatLogSlider(value=0.3, base=10, min=-1.5, max=0.5, step=0.05),
+                 query=widgets.FloatSlider(value=2.5, min=0.0, max=5.0, step=0.1));
+
+%% md
 ## 2.2 Scaled dot-product attention
 
 The Transformer (Vaswani et al., 2017) uses the dot product as the score. Stacking $n$ queries in
@@ -75,6 +118,15 @@ mean 0 and variance 1, then $\mathbf{q}^\top\mathbf{k}$ has variance $d$. For la
 are large, the softmax saturates to a one-hot vector, and its gradient vanishes. Dividing by
 $\sqrt{d}$ restores unit variance. The experiment below shows both effects.
 
+%% md
+![scaled dot-product attention with shapes](figures/02_sdpa_shapes.png)
+
+*Figure 2.3. One head of our SmallViT, drawn to scale: 65 tokens of width 192 are projected to Q, K, V (65 x 64); QK^T/sqrt(64) and a row-wise softmax give the 65 x 65 attention matrix A, and AV the output. The class-token row is highlighted. Layout adapted from Vaswani et al. (2017), Fig. 2 (left).*
+
+<img src="figures/third_party/d2l/attention-output.png" alt="d2l attention output" width="560">
+
+*Computing the output of attention pooling as a weighted average of values. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+
 %% code
 torch.manual_seed(0)
 for d in [16, 64, 256]:
@@ -84,6 +136,33 @@ for d in [16, 64, 256]:
         p = s.softmax(-1)
         print(f"d={d:3d} {name:8s}: score std {s.std():5.2f} | mean max weight "
               f"{p.max(-1).values.mean():.2f}")
+
+%% code
+# Interactive: the same 8 random query-key pairs at different widths d. Without the 1/sqrt(d)
+# scaling the scores grow like sqrt(d) and the softmax collapses onto one key.
+import ipywidgets as widgets
+
+torch.manual_seed(1)
+_q, _k = torch.randn(512), torch.randn(8, 512)
+
+
+def scaling_demo(d=64, scaled=True):
+    scores = _k[:, :d] @ _q[:d]
+    if scaled:
+        scores = scores / math.sqrt(d)
+    w = scores.softmax(-1)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 3))
+    a1.bar(range(8), scores, color="C0")
+    a1.set(title=f"scores (std {scores.std():.1f})", xlabel="key")
+    a2.bar(range(8), w, color="C3")
+    a2.set(title=f"softmax weights (max {w.max():.2f})", xlabel="key", ylim=(0, 1))
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(scaling_demo, d=widgets.IntSlider(value=64, min=4, max=512, step=4),
+                 scaled=widgets.Checkbox(value=True, description="divide by sqrt(d)"));
 
 %% code
 #@save
@@ -134,6 +213,11 @@ self-attention is **permutation-equivariant**. Any per-token operation (linear l
 LayerNorm) is too. A Transformer that sees an image as a *set* of patches therefore cannot know
 where each patch came from, unless we add position information explicitly (§2.6).
 
+%% md
+![permutation equivariance](figures/02_permutation.png)
+
+*Figure 2.4. Self-attention is permutation-equivariant: permuting the input tokens permutes the outputs in the same way, and every output is unchanged.*
+
 %% code
 torch.manual_seed(0)
 d = 16
@@ -162,6 +246,15 @@ The total cost is about the same as one head of full width. In code we compute $
 \mathbf{V}$ for all heads with a single `Linear(d, 3d)` and reshape `[b, n, 3d]` into
 `[3, b, heads, n, d/h]`. The module can store its attention weights (`save_attention=True`),
 which we use for visualization in Notebooks 05 and 06.
+
+%% md
+![multi-head attention as slices](figures/02_multihead.png)
+
+*Figure 2.5. Multi-head attention as it is computed: the 192-dimensional Q, K and V are cut into 3 slices of 64, each head attends separately, and the outputs are concatenated and mixed by W_O. Design adapted from d2l (§10.5).*
+
+<img src="figures/third_party/d2l/multi-head-attention.png" alt="d2l multi-head attention" width="520">
+
+*Multi-head attention: several attention heads in parallel, concatenated and followed by a linear layer. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
 #@save
@@ -236,6 +329,15 @@ but each output sees only 9 inputs. Attention pays quadratically for a *global* 
 every layer. We will see in Notebook 03 that the number of tokens of a ViT is set by the patch size,
 so the patch size directly controls this quadratic term.
 
+%% md
+<img src="figures/third_party/d2l/cnn-rnn-self-attention.png" alt="d2l CNN RNN self-attention" width="620">
+
+*Connections between the elements of a sequence for a CNN, an RNN and self-attention. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+
+![connectivity on the 8x8 patch grid](figures/02_connectivity.png)
+
+*Figure 2.6. The same comparison on the 8 x 8 grid of SmallViT patch tokens: which tokens can exchange information in one layer. A 3 x 3 convolution reaches 9 neighbours, an RNN the previous token, self-attention all 64.*
+
 %% code
 #@save
 def attention_macs(n: int, dim: int) -> Dict[str, int]:
@@ -274,6 +376,11 @@ from data; in Notebook 05 we visualize what the ViT's learned embeddings look li
 
 Other options include 2-D sinusoidal encodings for images and *relative* position biases added to
 the attention scores (used, e.g., in the Swin Transformer).
+
+%% md
+![sinusoidal positional encoding read-out](figures/02_sinusoid_readout.png)
+
+*Figure 2.7. Each dimension of the sinusoidal encoding is a sinusoid of its own frequency; the encoding of position i is read off where the vertical line at i crosses the curves. Design adapted from Bishop & Bishop (2024), Fig. 12.10.*
 
 %% code
 #@save
@@ -318,6 +425,11 @@ batch and behaves identically in train and eval mode, which suits variable-lengt
 | BatchNorm2d | batch $\times$ height $\times$ width, per channel | mini-batch / running average | differ |
 | LayerNorm | features, per token | the token itself | identical |
 
+%% md
+![LayerNorm vs BatchNorm](figures/02_layernorm_vs_batchnorm.png)
+
+*Figure 2.8. Which numbers share one mean and variance. LayerNorm normalizes each token over its features; BatchNorm normalizes each channel over the batch and all positions. Design adapted from Wu & He (2018), Fig. 2.*
+
 %% code
 torch.manual_seed(0)
 x = torch.randn(2, 5, 8) * 4 + 2
@@ -349,6 +461,15 @@ through a normalization; Xiong et al. (2020) show that at initialization the par
 output then receive much larger gradients than the rest, which is why Post-LN Transformers need a
 learning-rate warm-up to train stably. The experiment below compares the gradient norm of each
 block's parameters at initialization in a 12-block stack.
+
+%% md
+![Pre-LN vs Post-LN](figures/02_pre_vs_post_ln.png)
+
+*Figure 2.9. The residual stream (grey) in a Pre-LN block (left, used by ViT and our SmallViT) and a Post-LN block (right). Design adapted from Xiong et al. (2020), Fig. 1.*
+
+<img src="figures/third_party/d2l/transformer.png" alt="d2l Transformer" width="560">
+
+*The original encoder-decoder Transformer (Post-LN, 'add & norm'); a ViT uses only the encoder stack, with Pre-LN. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
 #@save

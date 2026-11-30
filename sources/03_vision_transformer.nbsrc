@@ -33,6 +33,11 @@ tokens, each a flattened vector of $3p^2$ pixel values. The original ViT uses $p
 $224 \times 224$ images ($N = 196$), hence the title *An Image Is Worth 16x16 Words*. On CIFAR-10
 we use $p = 4$ ($N = 64$) by default and also try $p = 2$ and $p = 8$.
 
+%% md
+<img src="figures/03_patchify.gif" alt="patchify animation" width="520">
+
+*Figure 3.1. Patchify: the 8 x 8 grid of 4 x 4 patches is read in row-major order and becomes a sequence of 64 tokens.*
+
 %% code
 #@save
 def img_to_patches(x: torch.Tensor, p: int) -> torch.Tensor:
@@ -89,6 +94,11 @@ rows/columns, or padding would create patches that are partly zeros), no padding
 group, and the flattening orders of kernel and patch agree. The convolution output `[b, d, H/p, W/p]`
 is then flattened to `[b, N, d]` in row-major order. We verify the claim numerically.
 
+%% md
+![patch embedding equals strided convolution](figures/03_patch_embed_conv.png)
+
+*Figure 3.2. Two views of the patch embedding: a shared linear map E applied to each flattened 4 x 4 x 3 patch (left), and a 4 x 4 convolution with stride 4 (right). With E[o,:] = vec(K[o,:,:,:]) they produce identical tokens. Design adapted from d2l (§11.8).*
+
 %% code
 torch.manual_seed(0)
 p, d = 4, 192
@@ -127,6 +137,10 @@ The embeddings are plain 1-D parameters, one per token index: the model is not t
 below patch 1 in the image grid and must learn the 2-D layout from data. Dosovitskiy et al. found
 that hand-designed 2-D or relative variants gave no clear improvement over learned 1-D embeddings.
 
+![class token and positional embedding](figures/03_cls_pos_embedding.png)
+
+*Figure 3.3. The input to the first block: a learned class token and 64 patch tokens, plus one learned positional embedding per index. The index n is all the model is given about where patch n sits in the 8 x 8 grid.*
+
 ## 3.4 The SmallViT
 
 Our ViT has width $d = 192$, 4 Transformer blocks with 3 heads each (head dimension 64), MLP ratio 2
@@ -138,6 +152,19 @@ Initialization follows the reference implementation (`timm`): truncated normal w
 deviation 0.02 for linear layers and the positional embedding, zeros for biases, and a near-zero
 class token. Small initial weights keep every residual branch close to zero at the start, so each
 block starts near the identity.
+
+%% md
+![SmallViT pipeline on a CIFAR-10 image](figures/03_vit_pipeline.png)
+
+*Figure 3.4. The whole SmallViT on a CIFAR-10 image, with the numbers of our model. Design adapted from Dosovitskiy et al. (2021), Fig. 1.*
+
+<img src="figures/third_party/vit/vit_figure.png" alt="original ViT figure" width="640">
+
+*The original ViT architecture. Source: Dosovitskiy et al. (2021), Figure 1, via github.com/google-research/vision_transformer (Apache License 2.0).*
+
+<img src="figures/third_party/d2l/vit.png" alt="d2l ViT" width="520">
+
+*The same architecture as drawn in d2l: patch embedding, positional embedding, n Pre-LN blocks, and an MLP head on the class token. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
 #@save
@@ -237,6 +264,11 @@ blocks operate on `[2, 65, 192]`, i.e. 64 patch tokens plus the class token.
 
 ## 3.5 Where are the parameters?
 
+%% md
+![parameter breakdown](figures/03_param_breakdown.png)
+
+*Figure 3.5. Where the parameters are. Left: the four blocks hold almost everything, for every patch size. Right: only the patch and positional embeddings change with p.*
+
 %% code
 def param_table(model: nn.Module) -> Dict[str, int]:
     groups: Dict[str, int] = {}
@@ -276,6 +308,11 @@ parts (projections, MLPs) cost $4\times$ more and the attention products about $
 
 We count MACs (weights layers with hooks from Notebook 01, plus the two attention products from
 Notebook 02) and measure forward/backward time and peak memory for a batch of 128 on the GPU.
+
+%% md
+![tokens and attention matrix vs patch size](figures/03_tokens_vs_patch_size.png)
+
+*Figure 3.6. Halving the patch size quadruples the number of tokens and multiplies the size of every attention matrix by about 16 (squares drawn to scale; MACs per image as computed below).*
 
 %% code
 #@save
@@ -323,6 +360,42 @@ for name, r in results.items():
     print(f"{name:10s} {str(r['tokens']):>7s} {r['MMACs']:9.1f} {r['attn %']:7.1f} "
           f"{r['ms_per_step']:9.1f} {r['peak_mem_mb']:9.0f}")
 
+%% code
+# Interactive: choose a patch size and see the token grid, the sequence length and the cost of
+# one attention layer (width 192) for a 32x32 image.
+import ipywidgets as widgets
+
+_img = load_cifar10(train=True)[12][0]
+
+
+def patch_size_demo(p=4):
+    g = 32 // p
+    n = g * g + 1
+    m = attention_macs(n, 192)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4), width_ratios=[1, 1.3])
+    a1.imshow(_img.permute(1, 2, 0))
+    for k in range(g + 1):
+        a1.axhline(k * p - 0.5, color="white", lw=0.8)
+        a1.axvline(k * p - 0.5, color="white", lw=0.8)
+    a1.set(xticks=[], yticks=[], title=f"p = {p}: {g}x{g} = {g * g} patches of {3 * p * p} values")
+    labels = ["tokens N+1", "attention entries\nper head", "M MACs: projections", "M MACs: QK^T and AV"]
+    vals = [n, n * n, (m["qkv"] + m["out_proj"]) / 1e6, (m["scores"] + m["weighted_sum"]) / 1e6]
+    bars = a2.bar(labels, vals, color=["C0", "C3", "C1", "C2"])
+    a2.set_yscale("log")
+    a2.set_ylim(0.01, 3e6)
+    for b, v in zip(bars, vals):
+        a2.text(b.get_x() + b.get_width() / 2, v * 1.3, f"{v:,.1f}" if v < 100 else f"{v:,.0f}",
+                ha="center", fontsize=9)
+    a2.set_title("one attention layer (log scale)")
+    a2.tick_params(axis="x", labelsize=8)
+    fig.tight_layout()
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(patch_size_demo, p=widgets.SelectionSlider(options=[1, 2, 4, 8, 16, 32], value=4,
+                                                             description="patch size"));
+
 %% md
 Going from $p = 8$ to $p = 2$ multiplies the computation by roughly 15–20× at an almost identical
 parameter count, and the share of the attention products grows with the number of tokens. Memory
@@ -344,6 +417,11 @@ Conditions for exact invariance: the permutation acts on the patch tokens after 
 equivalently, moves whole $p\times p$ patches aligned with the patch grid), the class token stays in
 place, and the model is in eval mode (dropout masks are random per position in train mode). Average
 pooling instead of a class token gives the same conclusion, because the mean is order-independent.
+
+%% md
+![a ViT without positional embedding sees a set](figures/03_set_of_patches.png)
+
+*Figure 3.7. Without positional embeddings, a ViT sees an image as a set of patch embeddings: an image and any grid-aligned shuffle of its patches give the same logits.*
 
 %% code
 torch.manual_seed(0)
@@ -373,6 +451,10 @@ information, and how much the answer matters for CIFAR-10, is an experimental qu
 Notebook 05.
 
 ## 3.8 CNN versus ViT at a glance
+![CNN vs ViT schematic](figures/03_cnn_vs_vit.png)
+
+*Figure 3.8. SmallCNN (top) builds a spatial hierarchy from local 3 x 3 operations; SmallViT (bottom) keeps a flat 8 x 8 token grid and lets every token attend to all others in every block.*
+
 
 | | SmallCNN | SmallViT ($p=4$) |
 |---|---|---|

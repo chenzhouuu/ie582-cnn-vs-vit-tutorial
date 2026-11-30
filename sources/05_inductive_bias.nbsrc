@@ -22,6 +22,11 @@ fields (E3) · 5.10 Putting locality back into the ViT (E5) · 5.11 All models a
 All evaluations in this notebook use the **validation** split. The test set is reserved for the final
 numbers in Notebook 07.
 
+%% md
+![inductive bias as a weight matrix](figures/05_inductive_bias_spectrum.png)
+
+*Figure 5.1. Who may influence whom. A dense layer has a free weight for every input–output pair; a convolution keeps only a band of shared weights (locality and weight sharing); the trained ViT's attention in block 1 is dense but its weights are recomputed from the content of each image (two validation images shown). Matrix view adapted from d2l §6.1 (Fig. 6.1.3) and Prince, Understanding Deep Learning, Fig. 10.4.*
+
 %% code
 from ie582_tutorial import *
 
@@ -167,6 +172,15 @@ We report the relative error $\|a - b\|/\|b\|$, computed only on the columns tha
 in the reference. For the ViT the "feature grid" is the $8\times8$ grid of patch tokens after the last
 block. Small errors against the shifted reference mean equivariant features.
 
+%% md
+![equivariant features, invariant prediction](figures/05_equivariance_invariance.png)
+
+*Figure 5.2. The commuting square on the trained SmallCNN: shifting the image (circularly, by 4 px) shifts a block-1 feature map with it (equivariance; the remaining error sits at the image border, where the convolution pads with zeros and the circular shift has created a seam), while the class probabilities change only a little (approximate invariance). Design adapted from Bishop & Bishop, Fig. 9.2, and Prince, Understanding Deep Learning, Fig. 10.1.*
+
+![max-pooling aliasing in 1-D](figures/05_pooling_aliasing.png)
+
+*Figure 5.3. Why a 1-pixel shift is not a clean shift after pooling: the same signal shifted by one position falls into different pooling windows, and the pooled output changes its values, not only its position. Redrawn after Zhang (2019), "Making Convolutional Networks Shift-Invariant Again", Fig. 4.*
+
 %% code
 #@save
 def vit_token_grid(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -263,6 +277,11 @@ circular shifts. The difference between the two separates two effects. A zero-fi
 *moves* the content and *destroys* the columns pushed out on the right (and adds black on the left).
 A circular shift only moves it (plus a seam at the wrap point).
 
+%% md
+<img src="figures/05_translation_sweep.gif" width="640">
+
+*Figure 5.4. One validation image shifted right pixel by pixel (zero fill), with each model's probability for the true class. The image was chosen because the ViT reacts strongly; averaged over the validation set the effect is much milder (plot below). Note the ViT's recovery at the patch-aligned shift of 4 px. Design adapted from Zhang (2019), Fig. 1, and Azulay & Weiss (2019), Fig. 1.*
+
 %% code
 acc_shift = {}
 for n, m in models.items():
@@ -281,6 +300,32 @@ ax.legend(fontsize=8)
 fig.tight_layout()
 pd.DataFrame({f"{n} / {k}": v for (n, k), v in acc_shift.items()},
              index=pd.Index(shifts, name="shift (px)")).T.round(4)
+
+%% code
+# Interactive: shift any validation image and compare the two models' predictions.
+import ipywidgets as widgets
+
+
+def show_shift(index=0, shift=0, mode="zero fill"):
+    x = val_images[index:index + 1]
+    xs = translate_right(x, shift) if mode == "zero fill" else torch.roll(x, shift, dims=-1)
+    fig, axes = plt.subplots(1, 3, figsize=(11, 2.8), gridspec_kw={"width_ratios": [1, 1.6, 1.6]})
+    axes[0].imshow(xs[0].permute(1, 2, 0).clamp(0, 1))
+    axes[0].set_title(f"true: {CIFAR10_CLASSES[val_labels[index]]}")
+    axes[0].axis("off")
+    for ax, (name, m) in zip(axes[1:], models.items()):
+        with torch.no_grad():
+            p = m.eval()(xs.to(device)).softmax(-1)[0].cpu()
+        ax.bar(range(10), p, color=["tab:red" if k == val_labels[index] else "gray" for k in range(10)])
+        ax.set_xticks(range(10))
+        ax.set_xticklabels([c[:4] for c in CIFAR10_CLASSES], rotation=60, fontsize=8)
+        ax.set(ylim=(0, 1), title=f"{name}: predicts {CIFAR10_CLASSES[int(p.argmax())]}")
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_shift, index=widgets.IntSlider(0, 0, len(val_images) - 1),
+                 shift=widgets.IntSlider(0, 0, 8), mode=widgets.Dropdown(options=["zero fill", "circular"]));
 
 %% md
 What the plot shows:
@@ -318,6 +363,11 @@ Two shuffles with different granularity:
 
 We compare them at the same *fraction of displaced regions* (0, 25, 50 and 100%), i.e. 0/2/4/8 swaps on
 the $4\times4$ grid and 0/8/16/32 swaps on the $8\times8$ grid.
+
+%% md
+![region shuffle versus token-aligned shuffle](figures/05_region_vs_token_shuffle.png)
+
+*Figure 5.5. The two shuffles on one image. Thick lines: the $4\times4$ grid of $8\times8$ regions; thin lines: the ViT's $8\times8$ grid of $4\times4$ patches. A region swap moves a $2\times2$ block of tokens with their internal order intact; the token-aligned shuffle moves single tokens. Design adapted from Naseer et al. (2021), "Intriguing Properties of Vision Transformers", Fig. 11.*
 
 %% code
 fractions = [0.0, 0.25, 0.5, 1.0]
@@ -452,6 +502,15 @@ moved as blocks) and the token-aligned shuffle are both of this kind for $p = 4$
 it moves pixels *within* patches (unless it is a multiple of 4) and replaces content at the borders.
 
 We check this numerically on the trained `vit_p4_nopos`.
+
+%% md
+![patches move, positions stay](figures/05_position_embedding_diagram.png)
+
+*Figure 5.6. Shuffling moves the patches but not the position embeddings: each patch is now added to a different $\mathbf{e}_k$, so a model with position embeddings sees a different input. Without them the shuffled input is the same set of tokens. Drawn for this tutorial.*
+
+<img src="figures/05_shuffle_logits.gif" width="900">
+
+*Figure 5.7. Seven random permutations of the 64 patches of one validation image and the class probabilities of three trained models. The bars of the CNN and of the ViT with position embeddings jump; the bars of the ViT without position embeddings do not move at all. Drawn for this tutorial.*
 
 %% code
 m = abl["vit_p4_nopos"].eval()
@@ -592,6 +651,11 @@ excluded (the remaining weights are renormalized). This is the analogue of a rec
 head with small $\bar d$ attends locally, like a convolution; a head with $\bar d$ near the value of
 uniform attention integrates information from the whole image.
 
+%% md
+![mean attention distance](figures/05_attention_distance.png)
+
+*Figure 5.8. Left and middle: the attention of one query patch (blue square) in the most local and the most global head of the trained ViT, with the attention-weighted distance $\bar d$ drawn as a circle. Right: $\bar d$ averaged over queries and 32 images for all 12 heads, against the value for uniform attention. Design adapted from Dosovitskiy et al. (2021), Fig. 7 (right), and Raghu et al. (2021), Fig. 3.*
+
 %% code
 #@save
 @torch.no_grad()
@@ -638,6 +702,41 @@ axes[0].set_ylabel("mean attention distance (px)")
 axes[0].legend(fontsize=7)
 fig.tight_layout()
 
+%% code
+# Interactive: where does each head of the trained ViT p=4 look? Choose an image, a block,
+# a head (or the head average) and a query (-1 = the class token, 0-63 = a patch).
+import ipywidgets as widgets
+
+
+def show_attention(index=0, block=1, head="mean", query=-1):
+    vit = models["vit_p4"].eval()
+    x = val_images[index:index + 1].to(device)
+    with torch.no_grad():
+        vit(x, save_attention=True)
+    a = vit.blocks[block - 1].attn.last_attn[0]                  # [heads, 65, 65]
+    a = a.mean(0) if head == "mean" else a[int(head)]
+    row = a[query + 1, 1:].reshape(8, 8).cpu()                   # attention to the 64 patches
+    fig, axes = plt.subplots(1, 2, figsize=(7, 3.4))
+    axes[0].imshow(x[0].cpu().permute(1, 2, 0).clamp(0, 1))
+    axes[0].set_title(f"image {index}")
+    axes[1].imshow(x[0].cpu().permute(1, 2, 0).clamp(0, 1), alpha=0.5)
+    axes[1].imshow(F.interpolate(row[None, None], size=32, mode="nearest")[0, 0], cmap="magma", alpha=0.6)
+    if query >= 0:
+        r, c = divmod(query, 8)
+        axes[1].add_patch(plt.Rectangle((4 * c - 0.5, 4 * r - 0.5), 4, 4, fill=False, ec="cyan", lw=2))
+    axes[1].set_title(f"block {block}, head {head}, query {'CLS' if query < 0 else query}")
+    for ax in axes:
+        ax.axis("off")
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+    for blk in vit.blocks:
+        blk.attn.last_attn = None
+
+
+interact(show_attention, index=widgets.IntSlider(0, 0, len(val_images) - 1),
+                 block=widgets.IntSlider(1, 1, 4), head=widgets.Dropdown(options=["mean", "0", "1", "2"]),
+                 query=widgets.IntSlider(-1, -1, 63));
+
 %% md
 In large ViTs trained on lots of data, Dosovitskiy et al. observed a *mixture* in the early layers:
 some heads attend very locally (a learned version of a convolution's locality), others globally, and
@@ -666,6 +765,11 @@ summed over its 192 features, before the final LayerNorm), compute
 $\big|\partial u / \partial \mathbf{x}\big|$ summed over colour channels, and average it over 100
 validation images. Both units are centred on pixel $(17.5, 17.5)$. We compare trained models with
 freshly initialized ones.
+
+%% md
+![theoretical receptive field growth](figures/05_receptive_field_growth.png)
+
+*Figure 5.9. Left: the theoretical receptive field of one centre unit of the SmallCNN after each layer (Notebook 01, §1.7), growing from $3\times3$ to the whole image. Right: in the ViT, a token can attend to every patch already in block 1. The effective receptive fields measured below are much smaller than these bounds. Design adapted from Bishop & Bishop, Fig. 10.9, and Luo et al. (2016).*
 
 %% code
 def erf_map(model: nn.Module, images: torch.Tensor) -> torch.Tensor:
@@ -775,6 +879,15 @@ markedly easier to optimize and less sensitive to the choice of optimizer and le
 Both are subclasses of `SmallViT` that override `make_patch_embed` (and, for LSA, the attention
 module through `attn_cls`). They are registered under new names, so `TrainConfig` and `train_or_load`
 work for them unchanged.
+
+%% md
+![shifted patch tokenization and locality self-attention](figures/05_spt_lsa.png)
+
+*Figure 5.10. Left: Shifted Patch Tokenization stacks the image with four copies shifted by half a patch (2 px), so one $4\times4$ token is built from $4\times4\times15 = 240$ values that include the neighbouring pixels. Right: Locality Self-Attention masks the diagonal and learns the temperature; attention of the first 17 tokens in block 4 of the trained baseline and SPT+LSA models. The learned temperatures (8.7–9.2) ended slightly above the baseline's fixed 8.0, i.e. slightly softer, not sharper, attention. Design adapted from Lee, Lee & Song (2021), Fig. 2.*
+
+![patchify stem versus convolutional stem](figures/05_patchify_vs_conv_stem.png)
+
+*Figure 5.11. The baseline's patchify stem (one $4\times4$, stride-4 convolution) and the convolutional stem used here (two $3\times3$, stride-2 convolutions and a $1\times1$ projection). Both give an $8\times8$ grid of 192-dimensional tokens, but a conv-stem token sees an overlapping $7\times7$ window instead of its own $4\times4$ patch. Design adapted from Xiao et al. (2021), Fig. 1.*
 
 %% code
 #@save

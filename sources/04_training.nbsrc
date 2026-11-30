@@ -41,6 +41,11 @@ probability they wrongly receive. `F.cross_entropy` takes logits directly and ev
 log-sum-exp in a numerically stable way. More generally, for a *soft* target distribution
 $\mathbf{t}$ (used by label smoothing and by Mixup below), $\ell = -\sum_k t_k \log \hat{y}_k$.
 
+%% md
+![logits, softmax and cross-entropy for one image](figures/04_softmax_cross_entropy.png)
+
+*Figure 4.1. One validation image through both trained models: logits, softmax probabilities (true class in orange) and the resulting loss on the $-\log\hat y_{\text{true}}$ curve. Design adapted from Prince, Understanding Deep Learning, Fig. 5.10, and d2l §4.1.*
+
 %% code
 torch.manual_seed(0)
 o = torch.randn(3, 10, requires_grad=True)
@@ -86,6 +91,15 @@ a normalization scale towards zero, or pulling every positional embedding toward
 not regularization but damage. The rule below (decay only tensors with at least two dimensions, minus
 the ViT's tokens) is the one used by `timm`, and it applies to both architectures alike.
 
+%% md
+<img src="figures/04_optimizer_race.gif" width="620">
+
+*Figure 4.2. SGD, SGD with momentum and Adam on an ill-conditioned quadratic (curvature 25 times larger along $w_2$), all from the same start. SGD zig-zags across the steep direction, momentum overshoots and spirals in, Adam's per-coordinate scaling heads more directly to the minimum. Design adapted from Bishop & Bishop, Figs. 7.3 and 7.6, and Distill, "Why Momentum Really Works".*
+
+![Adam with L2 versus AdamW](figures/04_adamw_decoupled.png)
+
+*Figure 4.3. Left: where the weight-decay term enters the update in Adam with an $L_2$ penalty and in AdamW. Right: the shrinkage a weight actually receives per step, relative to $\eta\lambda\theta$, for three gradient magnitudes. With the $L_2$ penalty the decay is divided by $\sqrt{\hat v}\approx|g|$, so weights with large gradients are barely regularized; AdamW applies the same decay to every weight. Schematic after Loshchilov & Hutter (2019).*
+
 %% code
 #@save
 def param_groups(model: nn.Module, weight_decay: float) -> List[dict]:
@@ -123,6 +137,11 @@ $$
 
 The schedule is updated after every mini-batch (not every epoch), so there are no sudden jumps.
 
+%% md
+![warm-up and cosine schedule with the ViT training loss](figures/04_warmup_cosine.png)
+
+*Figure 4.4. The learning-rate schedule of every run in this tutorial (blue) and the ViT's training loss per epoch (pink, right axis). Drawn for this tutorial; no textbook figure combines the two.*
+
 %% code
 #@save
 def warmup_cosine(optimizer: torch.optim.Optimizer, warmup_steps: int,
@@ -148,6 +167,32 @@ fig, ax = plt.subplots(figsize=(6, 2.8))
 ax.plot(np.arange(len(lrs)) / steps_per_epoch, lrs)
 ax.set(xlabel="epoch", ylabel="learning rate", title="2 epochs warm-up, then cosine decay")
 fig.tight_layout()
+
+%% code
+# Interactive: change the warm-up length, the number of epochs and the peak learning rate.
+import ipywidgets as widgets
+
+
+def show_schedule(warmup_epochs=2.0, epochs=30, peak_lr=1e-3, steps_per_epoch=352):
+    total = epochs * steps_per_epoch
+    warm = min(int(warmup_epochs * steps_per_epoch), int(0.2 * total))
+    opt = torch.optim.AdamW([nn.Parameter(torch.zeros(1))], lr=peak_lr)
+    factor = warmup_cosine(opt, warm, total).lr_lambdas[0]
+    steps = np.arange(0, total, 8)
+    fig, ax = plt.subplots(figsize=(6.5, 2.8))
+    ax.plot(steps / steps_per_epoch, [peak_lr * factor(int(t)) for t in steps])
+    ax.axvspan(0, warm / steps_per_epoch, color="orange", alpha=0.2)
+    ax.set(xlabel="epoch", ylabel="learning rate",
+           title=f"warm-up {warm} steps (capped at 20% of {total} steps)")
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_schedule,
+                 warmup_epochs=widgets.FloatSlider(value=2.0, min=0.0, max=10.0, step=0.5),
+                 epochs=widgets.IntSlider(value=30, min=5, max=100, step=5),
+                 peak_lr=widgets.FloatLogSlider(value=1e-3, base=10, min=-4, max=-2),
+                 steps_per_epoch=widgets.fixed(352));
 
 %% md
 ## 4.4 The training loop
@@ -456,6 +501,11 @@ A gap between training and validation accuracy therefore says nothing about over
 until the conditions are matched. We separate the three effects by evaluating the final models in
 several settings, changing one factor at a time.
 
+%% md
+![three measurement differences and their effect](figures/04_measurement_conditions.png)
+
+*Figure 4.5. Left: the three ways in which the logged training accuracy and the validation accuracy are measured differently. Right: the final models evaluated while changing one condition at a time (numbers from the table below); only D versus E compares like with like. Drawn for this tutorial.*
+
 %% code
 diag_loaders = make_loaders(batch_size=256, subset=2000 if QUICK else 0)
 rows = []
@@ -503,6 +553,11 @@ class. A CNN already builds part of this knowledge into its architecture; a ViT 
 bias and data are substitutes, the ViT should lose more than the CNN when augmentation is removed. We
 retrain both models with `augment="none"` and everything else unchanged.
 
+%% md
+![training and validation loss in three regimes](figures/04_fitting_regimes.png)
+
+*Figure 4.6. Training (online) and validation loss of three runs of this notebook: a good fit, underfitting and overfitting. The dot marks the lowest validation loss. Design adapted from Fleuret, The Little Book of Deep Learning, Fig. 3.5, and Goodfellow et al., Fig. 7.3, drawn with our runs.*
+
 %% code
 NO_AUG = {
     "cnn_noaug": TrainConfig(model="cnn", augment="none"),
@@ -547,6 +602,11 @@ $\lambda\,\ell(\mathbf{o}, y_a) + (1-\lambda)\,\ell(\mathbf{o}, y_b)$, which is 
 computes it. Both methods are standard in the recipes that made ViTs competitive on ImageNet-1k
 without extra data (DeiT; Touvron et al., 2021).
 
+%% md
+![Mixup and CutMix with soft labels](figures/04_mixup_cutmix.png)
+
+*Figure 4.7. Two training images, their Mixup blend ($\lambda = 0.7$) and a CutMix composite; the bars show the soft training target of each input. Design adapted from Yun et al. (2019), Table 1.*
+
 %% code
 xb, yb = next(iter(make_loaders(batch_size=8, augment="none")["train_clean"]))
 np.random.seed(3)
@@ -557,6 +617,41 @@ titles = [f"{CIFAR10_CLASSES[a]}" for a in yb] + \
     [f"{lam_m:.2f} {CIFAR10_CLASSES[a]}\n+ {1 - lam_m:.2f} {CIFAR10_CLASSES[b]}" for a, b in zip(ya, yb2)] + \
     [f"{lam_c:.2f} {CIFAR10_CLASSES[a]}\n+ {1 - lam_c:.2f} {CIFAR10_CLASSES[b]}" for a, b in zip(yb, yb3)]
 show_images(list(xb) + list(xm) + list(xc), titles, ncols=8, scale=1.7);
+
+%% code
+# Interactive: mix two of the images above with Mixup or CutMix and see the soft target.
+import ipywidgets as widgets
+
+
+def show_mix(i=0, j=1, lam=0.7, mode="mixup"):
+    a, b = xb[i], xb[j]
+    if mode == "mixup":
+        mixed, w = lam * a + (1 - lam) * b, lam
+    else:
+        side = int(round(32 * math.sqrt(1 - lam)))
+        y0 = x0 = (32 - side) // 2
+        mixed = a.clone()
+        mixed[:, y0:y0 + side, x0:x0 + side] = b[:, y0:y0 + side, x0:x0 + side]
+        w = 1 - side * side / 1024
+    fig, axes = plt.subplots(1, 4, figsize=(10, 2.6), gridspec_kw={"width_ratios": [1, 1, 1, 1.6]})
+    for ax, img, t in zip(axes, [a, b, mixed], ["image A", "image B", mode]):
+        ax.imshow(img.permute(1, 2, 0).clamp(0, 1))
+        ax.set_title(t)
+        ax.axis("off")
+    target = torch.zeros(10)
+    target[yb[i]] += w
+    target[yb[j]] += 1 - w
+    axes[3].bar(range(10), target, color="tab:orange")
+    axes[3].set_xticks(range(10))
+    axes[3].set_xticklabels([c[:4] for c in CIFAR10_CLASSES], rotation=60, fontsize=8)
+    axes[3].set(ylim=(0, 1.05), title="soft target")
+    plt.show()
+    plt.close("all")  # without this, headless execution (nbconvert) can hang
+
+
+interact(show_mix, i=widgets.IntSlider(0, 0, len(xb) - 1), j=widgets.IntSlider(1, 0, len(xb) - 1),
+                 lam=widgets.FloatSlider(value=0.7, min=0.0, max=1.0, step=0.05),
+                 mode=widgets.Dropdown(options=["mixup", "cutmix"]));
 
 %% md
 (Rows: original, Mixup, CutMix. One $\lambda$ is drawn per batch, as in the reference

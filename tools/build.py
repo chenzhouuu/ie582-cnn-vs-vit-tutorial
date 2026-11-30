@@ -81,6 +81,15 @@ def parse_source(path: Path) -> list[tuple[str, str]]:
     return [(kind, "\n".join(body).strip("\n")) for kind, body in cells if "\n".join(body).strip()]
 
 
+FIG_URL = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/figures/"
+
+
+def resolve_figures(text: str) -> str:
+    """Markdown image links to figures/... become absolute raw-GitHub URLs (Colab cannot
+    resolve paths relative to the notebook)."""
+    return re.sub(r"\]\(figures/", "](" + FIG_URL, text).replace('src="figures/', 'src="' + FIG_URL)
+
+
 def colab_badge(nb_name: str) -> str:
     url = f"https://colab.research.google.com/github/{REPO}/blob/{BRANCH}/notebooks/{nb_name}"
     return f"[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({url})"
@@ -92,6 +101,7 @@ def build_notebook(src: Path) -> tuple[nbformat.NotebookNode, list[str]]:
     nb_cells, saved = [], []
     for i, (kind, text) in enumerate(cells):
         if kind == "md":
+            text = resolve_figures(text)
             if i == 0:
                 text = colab_badge(nb_name) + "\n\n" + text
             nb_cells.append(new_markdown_cell(text))
