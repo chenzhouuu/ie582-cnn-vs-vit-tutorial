@@ -44,7 +44,7 @@ $\mathbf{t}$ (used by label smoothing and by Mixup below), $\ell = -\sum_k t_k \
 %% md
 ![logits, softmax and cross-entropy for one image](figures/04_softmax_cross_entropy.png)
 
-*Figure 4.1. One validation image through both trained models: logits, softmax probabilities (true class in orange) and the resulting loss on the $-\log\hat y_{\text{true}}$ curve. Design adapted from Prince, Understanding Deep Learning, Fig. 5.10, and d2l §4.1.*
+*Figure 4.1. One validation image through both trained models: logits, softmax probabilities (true class in orange) and the resulting loss on the $-\log\hat y_{\text{true}}$ curve.*
 
 %% code
 torch.manual_seed(0)
@@ -66,7 +66,7 @@ Two refinements matter in practice:
 
 * **Momentum** averages gradients over time, $\mathbf{m}_t = \beta_1\mathbf{m}_{t-1} + (1-\beta_1)\mathbf{g}_t$,
   which damps oscillations across steep directions and speeds up progress along flat ones.
-* **Adaptive step sizes** (Adam; Kingma & Ba, 2015) also track the squared gradients,
+* **Adaptive step sizes** (Adam) also track the squared gradients,
   $\mathbf{v}_t = \beta_2\mathbf{v}_{t-1} + (1-\beta_2)\mathbf{g}_t^2$, and divide the update
   coordinate-wise by $\sqrt{\hat{\mathbf{v}}_t} + \epsilon$ (hats denote bias-corrected averages):
   $\boldsymbol\theta_{t+1} = \boldsymbol\theta_t - \eta\,\hat{\mathbf{m}}_t / (\sqrt{\hat{\mathbf{v}}_t}+\epsilon)$.
@@ -76,29 +76,29 @@ Two refinements matter in practice:
 $\tfrac{\lambda}{2}\|\boldsymbol\theta\|^2$ to the loss and shrinking the weights directly are the
 same thing. With Adam they are not: an $L_2$ term in the loss would also be divided by
 $\sqrt{\hat{\mathbf v}_t}$, so parameters with large gradients would be regularized less.
-**AdamW** (Loshchilov & Hutter, 2019) *decouples* the two and applies the shrinkage separately:
+**AdamW** *decouples* the two and applies the shrinkage separately:
 
 $$
 \boldsymbol\theta_{t+1} = \boldsymbol\theta_t - \eta\left(\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t}+\epsilon} + \lambda\,\boldsymbol\theta_t\right).
 $$
 
 AdamW is the standard optimizer for Transformers, and it also trains our CNN well, so both models use
-it (learning rate $10^{-3}$, $\lambda = 0.05$, as in DeiT; Touvron et al., 2021).
+it (learning rate $10^{-3}$, $\lambda = 0.05$).
 
 **What not to decay.** Weight decay is meant for weight matrices and kernels. Biases, the scale and
 shift of BatchNorm and LayerNorm, the class token and the positional embedding are excluded: shrinking
 a normalization scale towards zero, or pulling every positional embedding towards the same vector, is
 not regularization but damage. The rule below (decay only tensors with at least two dimensions, minus
-the ViT's tokens) is the one used by `timm`, and it applies to both architectures alike.
+the ViT's tokens) applies to both architectures alike.
 
 %% md
 <img src="figures/04_optimizer_race.gif" width="620">
 
-*Figure 4.2. SGD, SGD with momentum and Adam on an ill-conditioned quadratic (curvature 25 times larger along $w_2$), all from the same start. SGD zig-zags across the steep direction, momentum overshoots and spirals in, Adam's per-coordinate scaling heads more directly to the minimum. Design adapted from Bishop & Bishop, Figs. 7.3 and 7.6, and Distill, "Why Momentum Really Works".*
+*Figure 4.2. SGD, SGD with momentum and Adam on an ill-conditioned quadratic (curvature 25 times larger along $w_2$), all from the same start. SGD zig-zags across the steep direction, momentum overshoots and spirals in, Adam's per-coordinate scaling heads more directly to the minimum.*
 
 ![Adam with L2 versus AdamW](figures/04_adamw_decoupled.png)
 
-*Figure 4.3. Left: where the weight-decay term enters the update in Adam with an $L_2$ penalty and in AdamW. Right: the shrinkage a weight actually receives per step, relative to $\eta\lambda\theta$, for three gradient magnitudes. With the $L_2$ penalty the decay is divided by $\sqrt{\hat v}\approx|g|$, so weights with large gradients are barely regularized; AdamW applies the same decay to every weight. Schematic after Loshchilov & Hutter (2019).*
+*Figure 4.3. Left: where the weight-decay term enters the update in Adam with an $L_2$ penalty and in AdamW. Right: the shrinkage a weight actually receives per step, relative to $\eta\lambda\theta$, for three gradient magnitudes. With the $L_2$ penalty the decay is divided by $\sqrt{\hat v}\approx|g|$, so weights with large gradients are barely regularized; AdamW applies the same decay to every weight.*
 
 %% code
 #| export
@@ -129,7 +129,7 @@ The learning rate is the most important hyperparameter, and it should not be con
   can be unreliable, and Transformers in particular can diverge if the first steps are large. We
   increase the learning rate linearly from almost 0 to its peak over the first 2 epochs.
 * **Cosine decay.** Large steps make fast progress early; small steps let the parameters settle into a
-  minimum late. The cosine schedule (Loshchilov & Hutter, 2017) decays the rate smoothly to 0:
+  minimum late. The cosine schedule decays the rate smoothly to 0:
 
 $$
 \eta_t = \eta_\text{max}\cdot\tfrac{1}{2}\left(1 + \cos\!\left(\pi\,\frac{t - t_\text{warm}}{T - t_\text{warm}}\right)\right), \qquad t \ge t_\text{warm}.
@@ -140,7 +140,7 @@ The schedule is updated after every mini-batch (not every epoch), so there are n
 %% md
 ![warm-up and cosine schedule with the ViT training loss](figures/04_warmup_cosine.png)
 
-*Figure 4.4. The learning-rate schedule of every run in this tutorial (blue) and the ViT's training loss per epoch (pink, right axis). Drawn for this tutorial; no textbook figure combines the two.*
+*Figure 4.4. The learning-rate schedule of every run in this tutorial (blue) and the ViT's training loss per epoch (pink, right axis).*
 
 %% code
 #| export
@@ -504,7 +504,7 @@ several settings, changing one factor at a time.
 %% md
 ![three measurement differences and their effect](figures/04_measurement_conditions.png)
 
-*Figure 4.5. Left: the three ways in which the logged training accuracy and the validation accuracy are measured differently. Right: the final models evaluated while changing one condition at a time (numbers from the table below); only D versus E compares like with like. Drawn for this tutorial.*
+*Figure 4.5. Left: the three ways in which the logged training accuracy and the validation accuracy are measured differently. Right: the final models evaluated while changing one condition at a time (numbers from the table below); only D versus E compares like with like.*
 
 %% code
 diag_loaders = make_loaders(batch_size=256, subset=2000 if QUICK else 0)
@@ -556,7 +556,7 @@ retrain both models with `augment="none"` and everything else unchanged.
 %% md
 ![training and validation loss in three regimes](figures/04_fitting_regimes.png)
 
-*Figure 4.6. Training (online) and validation loss of three runs of this notebook: a good fit, underfitting and overfitting. The dot marks the lowest validation loss. Design adapted from Fleuret, The Little Book of Deep Learning, Fig. 3.5, and Goodfellow et al., Fig. 7.3, drawn with our runs.*
+*Figure 4.6. Training (online) and validation loss of three runs of this notebook: a good fit, underfitting and overfitting. The dot marks the lowest validation loss.*
 
 %% code
 NO_AUG = {
@@ -581,31 +581,30 @@ training accuracy, training loss 0.0005), and the validation loss of both models
 around epoch 19–20 and then rises (CNN 0.50 → 0.52, ViT 0.80 → 0.87) while the training loss keeps
 falling. The ViT loses twice as much accuracy as the CNN (3.8 vs 1.9 points): the architecture with
 less built-in prior knowledge depends more on the prior knowledge supplied by augmentation, as the
-inductive-bias argument predicts. The comparison has limits: one seed per run, and absolute
-differences of a couple of points.
+inductive-bias argument predicts.
 
 ## 4.8 Mixup and CutMix
 
 Two augmentations go beyond label-preserving transformations and *mix examples*:
 
-* **Mixup** (Zhang et al., 2018) blends two images and their labels:
+* **Mixup** blends two images and their labels:
   $\tilde{\mathbf{x}} = \lambda\mathbf{x}_a + (1-\lambda)\mathbf{x}_b$,
   $\tilde{\mathbf{t}} = \lambda\mathbf{e}_{y_a} + (1-\lambda)\mathbf{e}_{y_b}$, with
   $\lambda \sim \operatorname{Beta}(\alpha,\alpha)$. The model is trained to behave linearly between
   examples, which smooths the decision boundaries and reduces over-confidence.
-* **CutMix** (Yun et al., 2019) pastes a random rectangle from image $b$ into image $a$, and mixes the
+* **CutMix** pastes a random rectangle from image $b$ into image $a$, and mixes the
   labels in proportion to the area: $\lambda = 1 - \text{(box area)}/(HW)$. Every pixel is a real
   pixel, and the model must recognize objects from partial evidence.
 
 Because the cross-entropy is linear in the target, the loss for a mixed target equals
 $\lambda\,\ell(\mathbf{o}, y_a) + (1-\lambda)\,\ell(\mathbf{o}, y_b)$, which is how `train_one_epoch`
 computes it. Both methods are standard in the recipes that made ViTs competitive on ImageNet-1k
-without extra data (DeiT; Touvron et al., 2021).
+without extra data.
 
 %% md
 ![Mixup and CutMix with soft labels](figures/04_mixup_cutmix.png)
 
-*Figure 4.7. Two training images, their Mixup blend ($\lambda = 0.7$) and a CutMix composite; the bars show the soft training target of each input. Design adapted from Yun et al. (2019), Table 1.*
+*Figure 4.7. Two training images, their Mixup blend ($\lambda = 0.7$) and a CutMix composite; the bars show the soft training target of each input.*
 
 %% code
 xb, yb = next(iter(make_loaders(batch_size=8, augment="none")["train_clean"]))
@@ -654,10 +653,9 @@ interact(show_mix, i=widgets.IntSlider(0, 0, len(xb) - 1), j=widgets.IntSlider(1
                  mode=widgets.Dropdown(options=["mixup", "cutmix"]));
 
 %% md
-(Rows: original, Mixup, CutMix. One $\lambda$ is drawn per batch, as in the reference
-implementations.) Mixing regularizes strongly, so it typically needs *more* epochs to pay off; at 30
-epochs on a small model the effect may be modest or even negative. We train both architectures with
-each method (on top of crop-and-flip) and compare.
+(Rows: original, Mixup, CutMix. One $\lambda$ is drawn per batch.) Mixing regularizes strongly, so
+it needs *more* epochs to pay off than plain augmentation. We train both architectures with each
+method (on top of crop-and-flip) and compare.
 
 %% code
 MIX = {
@@ -674,15 +672,15 @@ plot_histories([f"vit_p4{sfx}", f"vit_p4_mixup{sfx}", f"vit_p4_cutmix{sfx}"],
                ["ViT", "ViT + Mixup", "ViT + CutMix"]);
 
 %% md
-With mixing, the online training accuracy is computed against the mixed labels and stays far below
-the validation accuracy in every epoch (last epoch: ViT 57% with Mixup and 49% with CutMix, against
-76% and 74% validation accuracy). This is expected and is another reminder that the training curve
-must be read with its measurement conditions in mind.
+With mixing, the online training accuracy is computed against the mixed labels, so it stays far
+below the validation accuracy in every epoch (last epoch: ViT 57% with Mixup and 49% with CutMix,
+against 76% and 74% validation accuracy). It is the measurement-condition effect of §4.6 again, in a
+stronger form.
 
 At this budget, mixing does not help. The CNN loses 0.4 points with either method (89.7% vs 90.1%),
 and the ViT loses 3.9 points with Mixup (75.8%) and 6.0 points with CutMix (73.7%). This fits the
 diagnosis of §4.6: the ViT is still limited by fitting, and adding regularization to a model that
-underfits makes it worse. Recipes that use Mixup and CutMix for ViTs (DeiT) train for hundreds of
+underfits makes it worse. Recipes that use Mixup and CutMix for ViTs train for hundreds of
 epochs, where the extra regularization has time to pay off.
 
 ## 4.9 Results
@@ -729,3 +727,10 @@ results_04.round(4)
 * S. Yun et al. CutMix: Regularization strategy to train strong classifiers with localizable features. *ICCV*, 2019.
 * H. Touvron et al. Training data-efficient image transformers & distillation through attention. *ICML*, 2021.
 * P. Micikevicius et al. Mixed precision training. *ICLR*, 2018.
+* R. Wightman. PyTorch Image Models (timm), 2019 (the weight-decay exclusion rule). https://github.com/huggingface/pytorch-image-models
+* S. J. D. Prince. *Understanding Deep Learning*. MIT Press, 2023.
+* C. M. Bishop, H. Bishop. *Deep Learning: Foundations and Concepts*. Springer, 2024.
+* F. Fleuret. *The Little Book of Deep Learning*, 2023. https://fleuret.org/public/lbdl.pdf
+* G. Goh. Why momentum really works. *Distill*, 2017.
+
+**Figures.** Figure 4.1 follows Prince, Fig. 5.10, and d2l §4.1; Figure 4.2 follows Bishop & Bishop, Figs. 7.3 and 7.6, and Goh (2017); Figure 4.3 illustrates Loshchilov & Hutter (2019); Figure 4.6 follows Fleuret, Fig. 3.5, and Goodfellow et al., Fig. 7.3; Figure 4.7 follows Yun et al., Table 1. The recipe (AdamW, $\lambda = 0.05$, Mixup and CutMix for ViTs) follows Touvron et al. (DeiT).

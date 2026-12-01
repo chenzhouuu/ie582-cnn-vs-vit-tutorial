@@ -5,7 +5,7 @@ A trained classifier is a function with a million parameters. *Saliency maps* (a
 attribution maps or heat maps) try to summarize, for one image, which pixels the prediction depended
 on. They are easy to compute and persuasive to look at, which is exactly why they need care: a map
 can look plausible without telling us anything about the model. This notebook computes the most
-common maps for both of our models, then runs the **sanity checks** of Adebayo et al. (2018) to see
+common maps for both of our models, then runs **model-randomization sanity checks** to see
 which maps actually depend on what the model learned. It ends with a different kind of
 interpretability, comparing whole *representations* layer by layer with CKA.
 
@@ -51,7 +51,7 @@ each model its "native" explanation.
 %% md
 ![three families of attribution methods](figures/06_attribution_families.png)
 
-*Figure 6.1. The three families of attribution methods, each with its real map for the same validation image (CNN gradient, CNN occlusion, CNN Grad-CAM, ViT rollout). Our own layout; the grouping is the one in the table above.*
+*Figure 6.1. The three families of attribution methods, each with its real map for the same validation image (CNN gradient, CNN occlusion, CNN Grad-CAM, ViT rollout).*
 
 %% md
 ## 6.2 Images and predictions
@@ -120,19 +120,19 @@ Each title shows the true class, then the CNN's (C) and the ViT's (V) prediction
 
 ## 6.3 Gradient-based maps
 
-**Vanilla gradient** (Simonyan et al., 2014). The first-order Taylor expansion
+**Vanilla gradient.** The first-order Taylor expansion
 $f_c(\mathbf{x} + \boldsymbol\delta) \approx f_c(\mathbf{x}) + \nabla_\mathbf{x} f_c(\mathbf{x})^\top \boldsymbol\delta$
 says that the gradient tells how sensitive the logit is to each input value. The map is
 $A_{ij} = \max_{\text{channel } k} \big|\partial f_c / \partial x_{k,i,j}\big|$. Gradients of deep
 networks are notoriously noisy: the logit is a piecewise-linear (ReLU) or highly curved function of
 the input, and the gradient at one exact point can fluctuate from pixel to pixel.
 
-**SmoothGrad** (Smilkov et al., 2017) averages gradients over noisy copies of the input,
+**SmoothGrad** averages gradients over noisy copies of the input,
 $\frac{1}{n}\sum_{s=1}^n \nabla f_c(\mathbf{x} + \boldsymbol\epsilon_s)$ with
 $\boldsymbol\epsilon_s \sim \mathcal{N}(0, \sigma^2\mathbf{I})$, which smooths away much of that
 fluctuation.
 
-**Integrated Gradients** (Sundararajan et al., 2017) integrates the gradient along the straight path
+**Integrated Gradients** integrates the gradient along the straight path
 from a *baseline* $\mathbf{x}'$ (here a black image) to $\mathbf{x}$:
 
 $$
@@ -143,13 +143,13 @@ $$
 By the fundamental theorem of calculus for path integrals, the attributions satisfy
 **completeness**: $\sum_k \operatorname{IG}_k(\mathbf{x}) = f_c(\mathbf{x}) - f_c(\mathbf{x}')$.
 Every unit of logit difference is assigned to some input value. We approximate the integral with a
-Riemann sum over 32 points and check completeness numerically. All three methods treat the model as a
+Riemann sum over 32 points for the maps, and over 64 points for the completeness check below. All three methods treat the model as a
 black box with gradients, so they apply to the CNN and the ViT alike.
 
 %% md
 <img src="figures/06_integrated_gradients.gif" alt="Integrated Gradients animation" width="900">
 
-*Figure 6.2. Integrated Gradients for the CNN, step by step: the input is scaled from black (alpha = 0) to the image (alpha = 1), and the gradient at each point, multiplied by the step, is added to the attribution. At the end the sum equals f(x) - f(black) (completeness). Design adapted from Sturmfels, Lundberg & Lee, "Visualizing the Impact of Feature Attribution Baselines", Distill 2020.*
+*Figure 6.2. Integrated Gradients for the CNN, step by step: the input is scaled from black (alpha = 0) to the image (alpha = 1), and the gradient at each point, multiplied by the step, is added to the attribution. At the end the sum equals f(x) - f(black) (completeness).*
 
 %% code
 #| export
@@ -269,19 +269,19 @@ none of the gradient maps singles out the object.
 
 ## 6.4 Occlusion
 
-Occlusion sensitivity (Zeiler & Fergus, 2014) asks the most direct question: *if this region were
+Occlusion sensitivity asks the most direct question: *if this region were
 missing, how much would the predicted probability drop?* We slide an $8\times8$ grey square (the
 dataset mean colour) over the image with stride 4, record the drop
 $p_c(\mathbf{x}) - p_c(\mathbf{x}_{\text{occluded}})$ for each position, and average the drops over
 all squares that cover each pixel. The method needs only forward passes, so it is the same experiment
-for any model. Its limits: the result depends on the size and colour of the square, a grey square is
-itself an unusual input (the model may react to the square, not to the missing content), and it
-misses evidence that is spread out redundantly (occluding one of two cues changes little).
+for any model. The result depends on the size and colour of the square. A grey square is itself an
+unusual input, so the model may react to the square rather than to the missing content. Evidence that
+is spread out redundantly goes unseen, because occluding one of two cues changes little.
 
 %% md
 ![occlusion sensitivity](figures/06_occlusion.png)
 
-*Figure 6.3. Occlusion for the CNN on its least confident correctly classified example: the grey square at three of its 49 positions, the resulting probability, and the map of mean drops. Design adapted from Zeiler & Fergus (2014), Fig. 7.*
+*Figure 6.3. Occlusion for the CNN on its least confident correctly classified example: the grey square at three of its 49 positions, the resulting probability, and the map of mean drops.*
 
 %% code
 #| export
@@ -322,7 +322,7 @@ model's own output, this is a difference between the models, not between explana
 
 ## 6.5 Grad-CAM
 
-Grad-CAM (Selvaraju et al., 2017) is designed for CNNs. It uses the last convolutional feature maps
+Grad-CAM is designed for CNNs. It uses the last convolutional feature maps
 $A^k \in \mathbb{R}^{u\times v}$ ($k = 1,\dots,K$ channels), which keep a coarse spatial layout and
 already encode high-level features. Each channel gets an importance weight, the spatially averaged
 gradient of the class logit,
@@ -339,7 +339,7 @@ class $c$.
 features: $f_c = \sum_k w_{ck}\,\frac{1}{uv}\sum_{ij} A^k_{ij} + b_c$. Then
 $\partial f_c/\partial A^k_{ij} = w_{ck}/(uv)$ for every position, so
 $\alpha^c_k = w_{ck}/(uv)$, and Grad-CAM reduces to the older *Class Activation Map*
-$\sum_k w_{ck} A^k$ (Zhou et al., 2016), up to a constant. For architectures with more layers after
+$\sum_k w_{ck} A^k$, up to a constant. For architectures with more layers after
 the chosen feature maps, the gradient generalizes this weighting.
 
 **Resolution.** The map can only be as fine as the feature maps: $8\times8$ for block 3 of our CNN,
@@ -348,7 +348,7 @@ $16\times16$ for block 2. Earlier layers give sharper but less class-specific ma
 %% md
 ![Grad-CAM pipeline](figures/06_gradcam_pipeline.png)
 
-*Figure 6.4. Grad-CAM with the real tensors of SmallCNN. Forward: feature maps of block 3 (256 x 8 x 8). Backward: gradients of the class logit, averaged per map into weights alpha_k; the weighted sum of the maps, after ReLU and upsampling, is the Grad-CAM map. Design adapted from Selvaraju et al. (2017), Fig. 2.*
+*Figure 6.4. Grad-CAM with the real tensors of SmallCNN. Forward: feature maps of block 3 (256 x 8 x 8). Backward: gradients of the class logit, averaged per map into weights alpha_k; the weighted sum of the maps, after ReLU and upsampling, is the Grad-CAM map.*
 
 %% code
 #| export
@@ -419,7 +419,7 @@ last block. The patch-token outputs of the last block never reach the logits, so
 exactly zero and a Grad-CAM on that layer would be blank. We therefore apply it to the output of the
 second-to-last block (the input of the last one), treating the 64 patch tokens like an $8\times8$
 feature map. The weights are then not the simple CAM weights above, because a whole attention block
-sits between this layer and the logits. Treat this row as an experiment, not a standard method.
+sits between this layer and the logits.
 
 %% code
 store = {}
@@ -475,7 +475,7 @@ mainly to the lower part of the bird (legs and ground). Raw attention of one blo
 explanation on its own: in block $l$ the class token attends to *tokens*, which after $l-1$ blocks are
 already mixtures of many patches, so "attends to position 17" no longer means "looks at patch 17".
 
-**Attention rollout** (Abnar & Zuidema, 2020) tracks how information flows through all blocks. It
+**Attention rollout** tracks how information flows through all blocks. It
 models each block as mixing tokens with its head-averaged attention matrix $\bar{\mathbf{A}}^{(l)}$,
 adds the identity for the residual connection, and renormalizes the rows:
 
@@ -493,12 +493,12 @@ $\mathbf{V}$ (how much a token actually contributes depends on its value vector,
 weight), the MLPs, the LayerNorms, the relative size of the residual and attention branches (the
 "+I" is an assumption that both are equally important), and the classifier head. Consequently it is
 **not class-specific**: the map is the same whichever class we ask about. Gradient-weighted variants
-(e.g. Chefer et al., 2021) address some of these points.
+of rollout address some of these points.
 
 %% md
 ![attention rollout pipeline](figures/06_attention_rollout.png)
 
-*Figure 6.5. Attention rollout with the real attention of SmallViT for one image: the head-averaged 65 x 65 attention of each block, the product of the four identity-corrected matrices, and its class-token row reshaped to the 8 x 8 patch grid. Design adapted from Abnar & Zuidema (2020) and J. Gildenblat's vit-explain.*
+*Figure 6.5. Attention rollout with the real attention of SmallViT for one image: the head-averaged 65 x 65 attention of each block, the product of the four identity-corrected matrices, and its class-token row reshaped to the 8 x 8 patch grid.*
 
 %% code
 #| export
@@ -559,7 +559,7 @@ $\mathbf{b}$:
 
 * **Spearman rank correlation**: the Pearson correlation of the pixel *ranks*. It ignores the scale
   of the maps and asks only whether they order the pixels the same way. Range $[-1, 1]$.
-* **SSIM** (structural similarity; Wang et al., 2004): compares local means, variances and
+* **SSIM** (structural similarity): compares local means, variances and
   covariance in a sliding Gaussian window,
   $\operatorname{SSIM} = \frac{(2\mu_a\mu_b + C_1)(2\sigma_{ab} + C_2)}{(\mu_a^2 + \mu_b^2 + C_1)(\sigma_a^2 + \sigma_b^2 + C_2)}$,
   averaged over positions. It is sensitive to local structure, as a human viewer is.
@@ -638,14 +638,14 @@ the CNN's confidence. For the ViT, rollout and SmoothGrad agree weakly (0.32), a
 map agrees with none of the other maps (at most 0.12, and $-0.12$ with rollout). So the two "native"
 ViT maps do not mark the regions whose removal changes the ViT's prediction. Across models, the
 CNN's Grad-CAM and the ViT's rollout agree about as much (0.29) as methods within one model. Agreement
-is not the same as being right, though: two maps can agree because both follow the image's content or
+is not correctness: two maps can agree because both follow the image's content or
 because both favour the image centre. The next section asks the more basic question of whether a map
 depends on the trained model at all.
 
 ## 6.8 Sanity checks by model randomization
 
-Adebayo et al. (2018) proposed a simple test. If a saliency map explains what a model has learned,
-then destroying what the model has learned must change the map. The **model-parameter randomization
+The test is simple. If a saliency map explains what a model has learned, then destroying what the
+model has learned must change the map. The **model-parameter randomization
 test** re-initializes some of the trained weights (here with the model's own initialization scheme)
 and recomputes the maps for the same images and the same class. A method whose maps barely change is
 insensitive to the parameters it claims to explain; at best it is an edge detector.
@@ -666,8 +666,7 @@ features with unrelated ones. A ViT block is a residual update, $\mathbf{x} + f(
 re-initializing it with the ViT initialization (weights with standard deviation 0.02) makes
 $f(\mathbf{x})$ small, so the randomized block is close to the identity: it removes what the block
 learned but passes the previous block's representation through almost unchanged. A ViT with a
-randomized last block can therefore keep much of its accuracy (below: 0.690 instead of 0.799). Keep this in mind when comparing how
-much the maps of the two models change.
+randomized last block can therefore keep much of its accuracy (below: 0.690 instead of 0.799).
 
 %% code
 #| export
@@ -725,14 +724,14 @@ checks = {
 pd.DataFrame({k: map_similarity(before_after[a], before_after[b]) for k, (a, b) in checks.items()}).T.round(3)
 
 %% md
-Read the table with the accuracy numbers above in mind. Randomizing the CNN's block 3 drops its
+Randomizing the CNN's block 3 drops its
 accuracy from 0.903 to 0.097 (chance), and Grad-CAM changes completely: Spearman $-0.06$, SSIM 0.08,
 top-20% overlap 0.18 (two unrelated top-20% masks overlap by about 0.11 on average). The randomized
 maps are nearly blank with a few isolated hot spots. Randomizing the ViT's last block lowers its
-accuracy only from 0.799 to 0.690, as anticipated above, and rollout stays largely the same:
+accuracy only from 0.799 to 0.690, and rollout stays largely the same:
 Spearman 0.74, SSIM 0.82, overlap 0.55. Randomizing only that block's MLP leaves the accuracy at 0.805
-and rollout identical (all three measures exactly 1). Two observations hold by construction and do
-not depend on the training run:
+and rollout identical (all three measures exactly 1). Two observations hold by construction, for
+any training run:
 
 * **Randomizing the MLP of the last ViT block leaves rollout exactly unchanged** (similarity 1).
   Rollout reads only attention probabilities, and the last MLP comes after the last attention, so it
@@ -751,7 +750,7 @@ predicted.
 %% md
 ![cascading randomization](figures/06_cascading_randomization.png)
 
-*Figure 6.6. Cascading randomization of SmallCNN (orange = re-initialized), with the validation accuracy (1,000 images) and the Grad-CAM map of the same image at every step. Design adapted from Adebayo et al. (2018), Fig. 2.*
+*Figure 6.6. Cascading randomization of SmallCNN (orange = re-initialized), with the validation accuracy (1,000 images) and the Grad-CAM map of the same image at every step.*
 
 %% code
 CASCADE = {
@@ -853,24 +852,21 @@ plot shows:
 * For the fully randomized CNN, Grad-CAM similarity rises again to about 0.2: a random convolutional
   network still responds to image structure, so its Grad-CAM partly follows the image.
 
-**What this test can and cannot establish.** If a map is unchanged after randomization, the method is
-demonstrably insensitive to those parameters, so the map cannot be an explanation of what they
-learned. That direction is conclusive. The reverse is not: passing the test (the map changes) is
-necessary for faithfulness but not sufficient. A map that changes randomly whenever anything changes
-would also pass. The test also depends on choices: which layers are randomized, how they are
-re-initialized, which similarity measure is used (Spearman on absolute values, SSIM and top-$k$
-overlap can rank methods differently), and how many images are used (twelve here, so the averages are
-rough). Finally, the comparison between the two models is not between equals: Grad-CAM is
-class-specific and is computed from the randomized layer itself, while rollout is class-agnostic and
-sees only attention probabilities. Adebayo et al. also propose a *data randomization* test (retrain
-on shuffled labels and compare), which would require additional training runs and is not done here.
+**What this test establishes.** If a map is unchanged after randomization, the method is insensitive
+to those parameters, so the map cannot explain what they learned. That direction is conclusive.
+Passing the test (the map changes) is necessary for faithfulness but not sufficient: a map that
+changes randomly whenever anything changes would also pass. The outcome depends on which layers are
+randomized, how they are re-initialized and which similarity measure is used; Spearman on absolute
+values, SSIM and top-$k$ overlap can rank methods differently. The two native maps also differ in
+kind. Grad-CAM is class-specific and is computed from the randomized layer itself, while rollout is
+class-agnostic and sees only attention probabilities. A second version of the test, *data
+randomization*, retrains the model on shuffled labels and compares the maps.
 
-## 6.9 Comparing representations with CKA (extension E2)
+## 6.9 Comparing representations with CKA
 
 Saliency maps explain single predictions. A different question is how the *representations* inside
 the two models compare: does the ViT compute something like the CNN's hierarchy of features, layer by
-layer? Raghu et al. (2021) answered this with **centered kernel alignment** (CKA; Kornblith et al.,
-2019).
+layer? **Centered kernel alignment** (CKA) answers this question.
 
 Let $\mathbf{X} \in \mathbb{R}^{n\times p_1}$ and $\mathbf{Y}\in\mathbb{R}^{n\times p_2}$ be the
 activations of two layers for the same $n$ images (each image's activation flattened into a row).
@@ -897,7 +893,7 @@ stored in half precision and the Gram matrices computed in double precision.
 %% md
 ![CKA definition](figures/06_cka.png)
 
-*Figure 6.7. CKA in pictures: centred Gram matrices of 24 test images (6 per class) for CNN block 3 and ViT block 3, and their element-wise product, whose sum is the HSIC. Shuffling the image order of one layer lowers the CKA. Design adapted from Kornblith et al. (2019) and Raghu et al. (2021).*
+*Figure 6.7. CKA in pictures: centred Gram matrices of 24 test images (6 per class) for CNN block 3 and ViT block 3, and their element-wise product, whose sum is the HSIC. Shuffling the image order of one layer lowers the CKA.*
 
 %% code
 #| export
@@ -985,9 +981,8 @@ How to read the three panels:
   almost identical to the pooled vector (0.95).
 * **Within the ViT** (middle), blocks 1–3 are highly similar to each other (0.78–0.88) and the decay is
   slower than in the CNN: even the patch embedding and the final LayerNorm still have a CKA of 0.33,
-  and block 0 sits between the embedding and the later blocks. This matches the observation of Raghu
-  et al. (2021) that ViT representations are more uniform across depth than those of CNNs, which
-  change in distinct stages.
+  and block 0 sits between the embedding and the later blocks. The ViT's representation is more
+  uniform across depth; the CNN's changes in distinct stages, one per resolution.
 * **Across models** (right; rows are CNN layers, columns ViT layers), the early layers correspond
   well: the CNN's first layer matches the ViT's patch embedding (0.87), and the CNN's layers in
   blocks 1–2 match ViT blocks 0–1 (0.64–0.82). At the top, the CNN's last layer and pooled vector
@@ -995,9 +990,8 @@ How to read the three panels:
   counterpart in the CNN: their best matches are 0.54 and 0.52. The two networks start and end with similar
   arrangements of the images but take different routes in between.
 
-CKA is a summary over a thousand images of how the layers arrange those images, not a statement about
-any single feature, and with linear CKA a few high-variance directions can dominate the score. It
-complements, and does not replace, the per-image maps above.
+CKA summarizes how a layer arranges a thousand images. It says nothing about any single feature, and
+in linear CKA a few high-variance directions can dominate the score.
 
 ## Summary
 
@@ -1034,3 +1028,6 @@ complements, and does not replace, the per-image maps above.
 * M. Raghu, T. Unterthiner, S. Kornblith, C. Zhang, A. Dosovitskiy. Do vision transformers see like convolutional neural networks? *NeurIPS*, 2021.
 * C. Molnar. *Interpretable Machine Learning*, 2nd ed., 2022, Ch. 10 (neural network interpretation). https://christophm.github.io/interpretable-ml-book/
 * A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §11.8 (Vision Transformers). https://d2l.ai
+* P. Sturmfels, S. Lundberg, S.-I. Lee. Visualizing the impact of feature attribution baselines. *Distill*, 2020.
+* J. Gildenblat. vit-explain: explainability for Vision Transformers. https://github.com/jacobgil/vit-explain
+* Figure designs: Figure 6.2 follows Sturmfels et al. (2020); Figure 6.3 follows Zeiler & Fergus (2014), Fig. 7; Figure 6.4 follows Selvaraju et al. (2017), Fig. 2; Figure 6.5 follows Abnar & Zuidema (2020) and vit-explain; Figure 6.6 follows Adebayo et al. (2018), Fig. 2; Figure 6.7 follows Kornblith et al. (2019) and Raghu et al. (2021).

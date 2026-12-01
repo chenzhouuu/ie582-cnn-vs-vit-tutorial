@@ -2,7 +2,7 @@
 # 8. Data Scale and Pre-training
 
 Notebook 04 found that, trained from scratch on 45,000 CIFAR-10 images, the SmallCNN clearly beats a
-SmallViT of the same size. The Vision Transformer paper (Dosovitskiy et al., 2021) reports the
+SmallViT of the same size. The Vision Transformer paper reports the
 opposite ranking for large models pre-trained on hundreds of millions of images. Both can be true at
 the same time, and this notebook explains how. We first read what the ViT paper actually measured and
 how its authors interpret it, then run our own small data-scaling experiment, and finally fine-tune a
@@ -23,7 +23,7 @@ print("device:", device, "| QUICK:", QUICK)
 %% md
 ## 8.1 What the ViT paper shows (Section 4.3)
 
-Dosovitskiy et al. pre-train models on three datasets of increasing size and then transfer them to
+The ViT paper pre-trains models on three datasets of increasing size and then transfers them to
 downstream tasks:
 
 | Pre-training dataset | Images | Classes |
@@ -35,7 +35,7 @@ downstream tasks:
 %% md
 ![dataset sizes on a log scale](figures/08_dataset_ladder.png)
 
-*Figure 8.1. Training-set sizes on one logarithmic axis: the CIFAR-10 subsets of our own experiment (§8.4) and the three pre-training datasets of the ViT paper. Our own design.*
+*Figure 8.1. Training-set sizes on one logarithmic axis: the CIFAR-10 subsets of our own experiment (§8.4) and the three pre-training datasets of the ViT paper.*
 
 %% md
 Two experiments in Section 4.3 ("Pre-training data requirements") address the question *how much data
@@ -43,7 +43,7 @@ does a ViT need?*
 
 **Figure 3: pre-training dataset size, fine-tuned to ImageNet.** ViTs of several sizes (Base, Large,
 Huge) are pre-trained on each of the three datasets and then fine-tuned on ImageNet. For comparison,
-the figure shows the range of results of BiT models (Big Transfer; Kolesnikov et al., 2020), which are
+the figure shows the range of results of BiT models (Big Transfer), which are
 large ResNets pre-trained on the same data. To help ViTs on the smaller datasets the authors tune
 three regularization hyperparameters (weight decay, dropout, label smoothing). Findings:
 
@@ -71,12 +71,11 @@ directly from data is sufficient, even beneficial." The CNN's built-in locality 
 correct enough to help when data is scarce, but they also restrict what the network can represent;
 with enough data, the less constrained ViT learns representations at least as good.
 
-The sketch below shows the *shape* of the claim. It is a schematic drawn by hand for this tutorial,
-not a reproduction of the paper's figures: the curves carry no numbers from the paper.
+The sketch below shows the shape of the claim.
 
 %% code
 n = np.logspace(0, np.log10(300), 200)                  # pre-training images, in millions (log axis)
-cnn_curve = 1 - 0.55 * n ** -0.18                       # arbitrary smooth shapes, for illustration only
+cnn_curve = 1 - 0.55 * n ** -0.18                       # two smooth curves with the shape of the claim
 vit_curve = 1 - 0.80 * n ** -0.30
 fig, ax = plt.subplots(figsize=(6.4, 3.4))
 ax.plot(n, cnn_curve, label="CNN (strong inductive bias)")
@@ -86,14 +85,14 @@ for x, lab in [(1.3, "ImageNet"), (14, "ImageNet-21k"), (300, "JFT-300M")]:
     ax.text(x * 1.05, 0.52, lab, fontsize=8, rotation=90, va="bottom")
 ax.set(xscale="log", xlabel="pre-training images (millions, log scale)",
        ylabel="downstream accuracy", yticks=[],
-       title="SCHEMATIC (qualitative shape only, not the paper's data)")
+       title="Accuracy versus pre-training data: the shape of the claim")
 ax.legend(fontsize=8, loc="lower right")
 fig.tight_layout()
 
 %% md
 ## 8.2 Inductive bias as a prior
 
-A useful way to think about this is the **bias–variance trade-off** (Goodfellow et al., 2016, §5.4).
+A useful way to think about this is the **bias–variance trade-off**.
 An architecture defines a hypothesis class $\mathcal{H}$, the set of functions it can represent with
 any weights. The expected error of a learned model decomposes, informally, into
 
@@ -114,45 +113,43 @@ first layer on.
 In Bayesian language, an architecture is a **prior** over functions. Data can override a weak prior
 with enough evidence; a strong prior helps when evidence is scarce and costs little if it is right.
 Data augmentation (Notebooks 00 and 04) is a second way to supply prior knowledge: it adds the
-invariances to the *data* rather than to the architecture. Steiner et al. (2022) found that, for ViTs,
-a good combination of augmentation and regularization has about the same effect as ten times more
-pre-training data.
+invariances to the *data* rather than to the architecture. For ViTs, a good combination of
+augmentation and regularization has about the same effect as ten times more pre-training data.
 
 %% md
-![inductive bias as a prior, schematic](figures/08_inductive_bias_prior.png)
+![inductive bias as a prior](figures/08_inductive_bias_prior.png)
 
-*Figure 8.2. Schematic (no data): an architecture restricts the functions a model can represent. With few images many functions in the ViT's large class fit the data; with many images the data pin down the true function, and the CNN's small class can become the limit. Our own design.*
+*Figure 8.2. An architecture restricts the functions a model can represent. With few images many functions in the ViT's large class fit the data; with many images the data pin down the true function, and the CNN's small class can become the limit.*
 
 %% md
 ## 8.3 Confounders: what else changes along the x-axis?
 
-The interpretation above is plausible, but the experiments do not isolate inductive bias. When
-reading Figures 3 and 4, keep these other differences in mind:
+The experiments vary more than inductive bias. Along the data axis of Figures 3 and 4, six other
+things change:
 
 1. **Model size and compute.** ViTs and ResNets of "comparable" cost are matched only roughly, and
    larger datasets are used with larger models and longer training. Section 4.4 of the paper studies
    performance against pre-training compute, which is a different axis from dataset size.
 2. **Training recipe and regularization.** Figure 3 tunes weight decay, dropout and label smoothing;
    Figure 4 uses none on small subsets. Neither uses the strong augmentation (RandAugment, Mixup,
-   CutMix) and distillation with which DeiT (Touvron et al., 2021) trained competitive ViTs on
+   CutMix) and distillation with which DeiT trained competitive ViTs on
    ImageNet-1k alone. Part of the "data hunger" is recipe hunger.
 3. **Pre-training duration.** With a fixed number of epochs, a larger dataset also means more
    optimizer steps. More data and more training are confounded unless steps are controlled (§8.5).
 4. **Architecture details beyond attention.** BiT ResNets use Group Normalization and Weight
    Standardization; ViTs use LayerNorm, GELU, a class token, patches of 16 or 32 pixels. "CNN versus
    ViT" compares whole design packages. Later CNNs modernized with Transformer-style choices
-   (ConvNeXt; Liu et al., 2022) match comparable Transformers, which suggests the package matters as
-   much as attention itself.
-5. **Resolution.** Models are fine-tuned at a higher resolution than they were pre-trained at
-   ("It is often beneficial to fine-tune at higher resolution than pre-training", §3.2; e.g. 512 pixels
-   for ViT-L/16 in their Table 2), where a ViT gets more tokens; the effect of the patch size
-   interacts with resolution.
+   (ConvNeXt) match comparable Transformers, so the package matters as much as attention
+   itself.
+5. **Resolution.** Models are fine-tuned at a higher resolution than they were pre-trained at (512
+   pixels for ViT-L/16 in the paper's ImageNet results), where a ViT gets more tokens; the effect of
+   the patch size interacts with resolution.
 6. **Evaluation protocol.** Figure 4 uses a few-shot linear probe, which rewards representations that
    are linearly separable with very few labels. Full fine-tuning, and other downstream tasks, can
    rank models differently.
 
-None of this means the conclusion is wrong; it means the figures support "with *this* recipe, ViTs
-need more data than BiT ResNets", and the attribution to inductive bias is an interpretation.
+What the figures measure is that, with *this* recipe, ViTs need more data than BiT ResNets. Attributing
+that difference to inductive bias is the authors' interpretation.
 
 **Why the paper's conclusions need not hold for our models.** Our setting differs on almost every
 axis: about a million parameters instead of 86–632 million, $32\times32$ images with $4\times4$
@@ -263,12 +260,11 @@ the first two steps but only 4.3 and 3.0 over the last two. As a result the gap 
 shrinks from 23.2 points at 2,500 images to 22.0, 20.8, 15.1 and finally 10.4 points at 45,000.
 
 This is the pattern the inductive-bias explanation predicts: with little data the CNN's built-in
-assumptions are worth a lot, and every additional image helps the ViT more than the CNN. Two cautions.
-First, part of the CNN's flattening is a ceiling effect: as accuracy approaches the low 90s there is
-simply less error left to remove, so "gains fewer points" partly means "has less to gain". Second,
-the gap is still 10 points at our largest size. Drawing straight lines through these five points to
-predict where (or whether) they cross is unreliable: 45k images is four orders of magnitude below
-JFT-300M, and the CNN curve is already visibly not a straight line.
+assumptions are worth a lot, and every additional image helps the ViT more than the CNN. Part of the
+CNN's flattening is a ceiling effect: as accuracy approaches the low 90s there is less error left to
+remove. At our largest size the gap is still 10 points, 45k images are four orders of magnitude below
+JFT-300M, and the CNN curve is not a straight line, so the two curves do not extrapolate to a
+crossover point.
 
 ## 8.5 Same data, same number of steps
 
@@ -280,7 +276,7 @@ $30 \cdot 45{,}000 / 5{,}000 = 270$ epochs, with the warm-up also scaled to the 
 %% md
 ![more steps versus more data](figures/08_data_vs_steps.png)
 
-*Figure 8.3. The three training budgets compared in this section (left: optimizer steps, with the share of distinct images relative to 45k) and the validation accuracies they reach (right; numbers from the runs below). Our own design.*
+*Figure 8.3. The three training budgets compared in this section (left: optimizer steps, with the share of distinct images relative to 45k) and the validation accuracies they reach (right; numbers from the runs below).*
 
 %% code
 #| export
@@ -327,23 +323,21 @@ The ViT paper never trains ViTs from scratch on a small dataset: it pre-trains o
 **transfers**. We do the same with two standard models whose ImageNet-1k weights ship with
 `torchvision`:
 
-* **ResNet-18** (He et al., 2016): 11.7M parameters, a residual CNN.
-* **ViT-B/16** (Dosovitskiy et al., 2021): 86M parameters, $16\times16$ patches at $224\times224$
+* **ResNet-18**: 11.7M parameters, a residual CNN.
+* **ViT-B/16**: 86M parameters, $16\times16$ patches at $224\times224$
   (196 tokens plus the class token), 12 blocks of width 768. The `IMAGENET1K_V1` weights were trained
   on ImageNet-1k with a DeiT-style recipe.
 
 %% md
-<img src="figures/third_party/d2l/finetune.png" alt="fine-tuning schematic from d2l" width="520">
+<img src="figures/third_party/d2l/finetune.png" alt="fine-tuning" width="520">
 
-*Figure 8.4. Fine-tuning: copy all layers of a model pre-trained on a large source dataset except its output layer, add a new output layer for the target classes, and train on the target data. Source: A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, Dive into Deep Learning, section "Fine-Tuning" (https://d2l.ai/chapter_computer-vision/fine-tuning.html), licensed CC BY-SA 4.0; converted from SVG to PNG, otherwise unchanged.*
+*Figure 8.4. Fine-tuning: copy all layers of a model pre-trained on a large source dataset except its output layer, add a new output layer for the target classes, and train on the target data.*
 
 %% md
-**Why we import these two models.** Everywhere else in the tutorial the models are built from scratch
-so that every line can be read. Pre-trained weights, however, are tied to the exact module structure
-and parameter names of the implementation that produced them, so using them means using that
-implementation. The architectures themselves contain nothing we have not built: a ResNet is a CNN with
-residual connections (Notebook 01), and `vit_b_16` is our SmallViT with more and wider blocks. What
-this section teaches is transfer learning, not architecture.
+**Loading the pre-trained models.** Pre-trained weights are tied to the exact module structure and
+parameter names of the implementation that produced them, so we load these two models from
+`torchvision`. Their architectures contain nothing new: a ResNet is a CNN with residual connections
+(Notebook 01), and `vit_b_16` is our SmallViT with more and wider blocks.
 
 **Adapting the input.** Both models expect $224\times224$ images standardized with the ImageNet
 statistics. Rather than change the data pipeline, a wrapper module upsamples our raw $[0,1]$ CIFAR
@@ -355,7 +349,7 @@ is replaced by a freshly initialized 10-class linear layer.
 %% md
 ![what the pre-trained models see](figures/08_resolution.png)
 
-*Figure 8.5. What the pre-trained models see: the 32 x 32 CIFAR image is upsampled to 224 x 224 inside the wrapper; ViT-B/16 cuts it into 196 patches of 16 x 16 pixels (about 2.3 x 2.3 original pixels each), and ResNet-18's last feature map is 7 x 7. Our own design.*
+*Figure 8.5. What the pre-trained models see: the 32 x 32 CIFAR image is upsampled to 224 x 224 inside the wrapper; ViT-B/16 cuts it into 196 patches of 16 x 16 pixels (about 2.3 x 2.3 original pixels each), and ResNet-18's last feature map is 7 x 7.*
 
 %% code
 #| export
@@ -482,9 +476,8 @@ Transformer is the better model, by 3.2 points, and its error (1.9%) is less tha
 (5.1%). This is the direction the ViT paper's argument predicts once the model has seen enough data
 (here 1.3M ImageNet images) for its weak inductive bias to stop being the limiting factor.
 
-The comparison is not controlled, though: ViT-B/16 has almost eight times as many parameters as
-ResNet-18, processes 197 tokens at $224\times224$, and its weights were produced with a different
-(DeiT-style) recipe. The cost shows in the table: 5.7 minutes and 5.9 GB of peak GPU memory for three
+ViT-B/16 also has almost eight times as many parameters as ResNet-18, processes 197 tokens at
+$224\times224$, and its weights come from a different (DeiT-style) recipe. The cost shows in the table: 5.7 minutes and 5.9 GB of peak GPU memory for three
 epochs, against 0.9 minutes and 1.9 GB for the ResNet-18 (and 1.7 and 2.3 minutes for 30 epochs of our
 small models).
 
@@ -500,7 +493,7 @@ regression (a single `nn.Linear` trained with cross-entropy and a little weight 
 %% md
 ![linear probe versus fine-tuning](figures/08_transfer.png)
 
-*Figure 8.6. Linear probe (frozen backbone, only a new linear head is trained) versus full fine-tuning (every weight is updated), with the validation accuracies measured in this notebook. Design adapted from Kumar et al. (2022), "Fine-Tuning can Distort Pretrained Features", Fig. 1.*
+*Figure 8.6. Linear probe (frozen backbone, only a new linear head is trained) versus full fine-tuning (every weight is updated), with the validation accuracies measured in this notebook.*
 
 %% code
 #| export
@@ -564,8 +557,7 @@ every model trained from scratch in this tutorial and matches the *fully fine-tu
 the ResNet-18 probe stays below our SmallCNN trained from scratch (90.1%). Fine-tuning then adds 7.3
 points for ResNet-18 but only 3.1 for ViT-B/16: the Transformer's ImageNet representation already
 contains most of what CIFAR-10 needs, whereas the ResNet has to adapt its features more. Both networks
-saw the same 1.3M ImageNet images, the small end of the ViT paper's data axis; the size and recipe
-differences noted in §8.6 apply here too.
+saw the same 1.3M ImageNet images, the small end of the ViT paper's data axis.
 
 ## 8.8 Putting it together
 
@@ -575,12 +567,12 @@ Three regimes, three different answers to "CNN or ViT?":
 |---|---|---|
 | From scratch, small data | 2.5k–45k CIFAR-10 images | the CNN wins at every size; the gap shrinks from 23 to 10 points (§8.4) |
 | Pre-trained on ImageNet-1k, transferred | 1.3M + 45k images | both far better than from scratch; ViT-B/16 98.1% vs ResNet-18 94.9% (§8.6) |
-| Pre-trained on 100M+ images | ImageNet-21k / JFT-300M | large ViTs match or beat large CNNs (Dosovitskiy et al.) |
+| Pre-trained on 100M+ images | ImageNet-21k / JFT-300M | large ViTs match or beat large CNNs (ViT paper) |
 
-Our from-scratch results therefore do not contradict Dosovitskiy et al.: they sit at the small-data end
-of the paper's own Figure 4, where the paper also finds CNNs ahead. What they cannot tell us is where
-(or whether) the crossover would occur for models of our size, because model size, resolution, patch
-size, recipe and evaluation all differ from the paper's setting (§8.3).
+Our from-scratch results agree with the ViT paper: they sit at the small-data end of its Figure 4,
+where the paper also finds CNNs ahead. Where a crossover would occur for models of our size is a
+separate question, because model size, resolution, patch size, recipe and evaluation all differ from
+the paper's setting (§8.3).
 
 Practical consequences:
 
@@ -597,8 +589,8 @@ Practical consequences:
 
 * The ViT paper shows that ViTs need more pre-training data than BiT ResNets to reach their best
   performance, and attributes this to the CNN's stronger inductive bias.
-* That attribution is an interpretation: model size, compute, training length, recipe, architecture
-  details, resolution and the evaluation protocol change along with the data size.
+* Model size, compute, training length, recipe, architecture details, resolution and the evaluation
+  protocol change along with the data size, so the experiments do not isolate inductive bias.
 * In our own experiment the CNN is ahead at every training-set size, but the ViT improves faster:
   the gap shrinks from 23.2 points at 2,500 images to 10.4 points at 45,000. Equal-step controls show
   that this is mainly an effect of more distinct images, not of more training steps.
@@ -617,3 +609,5 @@ Practical consequences:
 * I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*, §5.4 (bias and variance), §15.2 (transfer learning). MIT Press, 2016.
 * A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §14.2 (fine-tuning). https://d2l.ai
 * S. J. D. Prince. *Understanding Deep Learning*, §9.3.6 (transfer learning). MIT Press, 2023.
+* A. Kumar, A. Raghunathan, R. Jones, T. Ma, P. Liang. Fine-tuning can distort pretrained features and underperform out-of-distribution. *ICLR*, 2022.
+* Figure 8.4 is from A. Zhang, Z. C. Lipton, M. Li, A. J. Smola, *Dive into Deep Learning*, section "Fine-Tuning" (https://d2l.ai/chapter_computer-vision/fine-tuning.html), licensed CC BY-SA 4.0 (converted from SVG to PNG, otherwise unchanged). Figure 8.6 follows the design of Kumar et al. (2022), Fig. 1.

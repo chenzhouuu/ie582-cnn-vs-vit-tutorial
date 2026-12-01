@@ -30,19 +30,19 @@ $$
 
 where $a$ is a *scoring function* and the softmax makes the weights positive and sum to one.
 
-This idea is older than deep learning. **Nadaraya–Watson kernel regression** (1964) predicts
-$f(x)$ as an average of training targets $y_i$, weighted by how close $x$ is to each training input
-$x_i$; with a Gaussian kernel the score is $a(x, x_i) = -\tfrac{1}{2}(x - x_i)^2 / h^2$. Queries are
-test inputs, keys are training inputs, values are training targets (d2l §11.2).
+The idea is older than deep learning. **Nadaraya–Watson kernel regression** predicts $f(x)$ as an
+average of training targets $y_i$, weighted by how close $x$ is to each training input $x_i$; with a
+Gaussian kernel the score is $a(x, x_i) = -\tfrac{1}{2}(x - x_i)^2 / h^2$. Queries are test inputs,
+keys are training inputs, values are training targets.
 
 %% md
 ![hard vs soft lookup](figures/02_dict_lookup.png)
 
-*Figure 2.1. A dictionary returns the value of the one matching key; attention returns a softmax-weighted average of all values. Design adapted from d2l (Fig. 10.1.1).*
+*Figure 2.1. A dictionary returns the value of the one matching key; attention returns a softmax-weighted average of all values.*
 
-<img src="figures/third_party/d2l/qkv.png" alt="d2l attention pooling" width="520">
+<img src="figures/third_party/d2l/qkv.png" alt="attention pooling" width="520">
 
-*Attention pooling: the query is compared with every key, and the resulting weights combine the values. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 2.2. Attention pooling: the query is compared with every key, and the resulting weights combine the values.*
 
 %% code
 torch.manual_seed(0)
@@ -70,7 +70,7 @@ network decides what "similar" means.
 
 <img src="figures/02_nadaraya_watson.gif" alt="Nadaraya-Watson animation" width="560">
 
-*Figure 2.2. Nadaraya-Watson regression as attention: as the query (red line) moves, the weights (bottom panel and dot sizes) follow the nearby keys and trace out the estimate.*
+*Figure 2.3. Nadaraya-Watson regression as attention: as the query (red line) moves, the weights (bottom panel and dot sizes) follow the nearby keys and trace out the estimate.*
 
 %% code
 # Interactive: change the bandwidth h and the query position; the dots' size is the
@@ -104,7 +104,7 @@ interact(nadaraya_watson_demo,
 %% md
 ## 2.2 Scaled dot-product attention
 
-The Transformer (Vaswani et al., 2017) uses the dot product as the score. Stacking $n$ queries in
+The Transformer uses the dot product as the score. Stacking $n$ queries in
 $\mathbf{Q} \in \mathbb{R}^{n\times d}$, $m$ keys in $\mathbf{K}\in\mathbb{R}^{m\times d}$ and values
 in $\mathbf{V}\in\mathbb{R}^{m\times d_v}$:
 
@@ -121,11 +121,11 @@ $\sqrt{d}$ restores unit variance. The experiment below shows both effects.
 %% md
 ![scaled dot-product attention with shapes](figures/02_sdpa_shapes.png)
 
-*Figure 2.3. One head of our SmallViT, drawn to scale: 65 tokens of width 192 are projected to Q, K, V (65 x 64); QK^T/sqrt(64) and a row-wise softmax give the 65 x 65 attention matrix A, and AV the output. The class-token row is highlighted. Layout adapted from Vaswani et al. (2017), Fig. 2 (left).*
+*Figure 2.4. One head of our SmallViT, drawn to scale: 65 tokens of width 192 are projected to Q, K, V (65 x 64); QK^T/sqrt(64) and a row-wise softmax give the 65 x 65 attention matrix A, and AV the output. The class-token row is highlighted.*
 
-<img src="figures/third_party/d2l/attention-output.png" alt="d2l attention output" width="560">
+<img src="figures/third_party/d2l/attention-output.png" alt="attention output" width="560">
 
-*Computing the output of attention pooling as a weighted average of values. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 2.5. The output of attention pooling is a weighted average of the values.*
 
 %% code
 torch.manual_seed(0)
@@ -197,7 +197,7 @@ $\mathbf{X}\in\mathbb{R}^{n\times d}$ through learned matrices:
 $\mathbf{Q}=\mathbf{X}\mathbf{W}_Q$, $\mathbf{K}=\mathbf{X}\mathbf{W}_K$, $\mathbf{V}=\mathbf{X}\mathbf{W}_V$.
 Every output token is a content-dependent mixture of *all* input tokens.
 
-An important property: self-attention has **no notion of order**. Let $\mathbf{P}$ be a permutation
+Self-attention has **no notion of order**. Let $\mathbf{P}$ be a permutation
 matrix that reorders the tokens. Then
 
 $$
@@ -216,7 +216,7 @@ where each patch came from, unless we add position information explicitly (§2.6
 %% md
 ![permutation equivariance](figures/02_permutation.png)
 
-*Figure 2.4. Self-attention is permutation-equivariant: permuting the input tokens permutes the outputs in the same way, and every output is unchanged.*
+*Figure 2.6. Self-attention is permutation-equivariant: permuting the input tokens permutes the outputs in the same way, and every output is unchanged.*
 
 %% code
 torch.manual_seed(0)
@@ -250,11 +250,11 @@ which we use for visualization in Notebooks 05 and 06.
 %% md
 ![multi-head attention as slices](figures/02_multihead.png)
 
-*Figure 2.5. Multi-head attention as it is computed: the 192-dimensional Q, K and V are cut into 3 slices of 64, each head attends separately, and the outputs are concatenated and mixed by W_O. Design adapted from d2l (§10.5).*
+*Figure 2.7. Multi-head attention as it is computed: the 192-dimensional Q, K and V are cut into 3 slices of 64, each head attends separately, and the outputs are concatenated and mixed by W_O.*
 
-<img src="figures/third_party/d2l/multi-head-attention.png" alt="d2l multi-head attention" width="520">
+<img src="figures/third_party/d2l/multi-head-attention.png" alt="multi-head attention" width="520">
 
-*Multi-head attention: several attention heads in parallel, concatenated and followed by a linear layer. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 2.8. Several attention heads run in parallel; their outputs are concatenated and passed through a linear layer.*
 
 %% code
 #| export
@@ -330,13 +330,13 @@ every layer. We will see in Notebook 03 that the number of tokens of a ViT is se
 so the patch size directly controls this quadratic term.
 
 %% md
-<img src="figures/third_party/d2l/cnn-rnn-self-attention.png" alt="d2l CNN RNN self-attention" width="620">
+<img src="figures/third_party/d2l/cnn-rnn-self-attention.png" alt="CNN, RNN and self-attention" width="620">
 
-*Connections between the elements of a sequence for a CNN, an RNN and self-attention. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 2.9. Connections between the elements of a sequence in a CNN, an RNN and self-attention.*
 
 ![connectivity on the 8x8 patch grid](figures/02_connectivity.png)
 
-*Figure 2.6. The same comparison on the 8 x 8 grid of SmallViT patch tokens: which tokens can exchange information in one layer. A 3 x 3 convolution reaches 9 neighbours, an RNN the previous token, self-attention all 64.*
+*Figure 2.10. The same comparison on the 8 x 8 grid of SmallViT patch tokens: which tokens can exchange information in one layer. A 3 x 3 convolution reaches 9 neighbours, an RNN the previous token, self-attention all 64.*
 
 %% code
 #| export
@@ -359,7 +359,7 @@ for n in [16, 64, 256, 1024]:
 Because self-attention is permutation-equivariant, position information must be *added to the
 tokens*. Two common choices:
 
-**Sinusoidal encoding** (Vaswani et al., 2017). Position $i$ gets a fixed vector $\mathbf{p}_i$ with
+**Sinusoidal encoding.** Position $i$ gets a fixed vector $\mathbf{p}_i$ with
 
 $$
 p_{i,2j} = \sin\!\big(i / 10000^{2j/d}\big), \qquad p_{i,2j+1} = \cos\!\big(i / 10000^{2j/d}\big).
@@ -370,17 +370,17 @@ written with smooth waves: low dimensions change quickly with position, high dim
 any fixed offset $\delta$, $\mathbf{p}_{i+\delta}$ is a linear function (a rotation) of
 $\mathbf{p}_i$, which makes relative positions easy to read out.
 
-**Learned encoding** (BERT, ViT). Each position gets a free parameter vector, initialized randomly
-and trained with the rest of the model. It is more flexible but must learn all spatial relations
+**Learned encoding.** Each position gets a free parameter vector, initialized randomly and trained
+with the rest of the model, as in BERT and ViT. It is more flexible but must learn all spatial relations
 from data; in Notebook 05 we visualize what the ViT's learned embeddings look like after training.
 
 Other options include 2-D sinusoidal encodings for images and *relative* position biases added to
-the attention scores (used, e.g., in the Swin Transformer).
+the attention scores, as in the Swin Transformer.
 
 %% md
 ![sinusoidal positional encoding read-out](figures/02_sinusoid_readout.png)
 
-*Figure 2.7. Each dimension of the sinusoidal encoding is a sinusoid of its own frequency; the encoding of position i is read off where the vertical line at i crosses the curves. Design adapted from Bishop & Bishop (2024), Fig. 12.10.*
+*Figure 2.11. Each dimension of the sinusoidal encoding is a sinusoid of its own frequency; the encoding of position i is read off where the vertical line at i crosses the curves.*
 
 %% code
 #| export
@@ -415,7 +415,7 @@ parallel to the diagonal).
 
 ## 2.7 Layer normalization
 
-Transformers normalize with **LayerNorm** (Ba et al., 2016) instead of BatchNorm: the mean and
+Transformers normalize with **LayerNorm** instead of BatchNorm: the mean and
 variance are computed over the $d$ features *of each token separately*, followed by a learned
 per-feature scale and shift. Unlike BatchNorm, LayerNorm does not depend on the other examples in the
 batch and behaves identically in train and eval mode, which suits variable-length sequences.
@@ -428,7 +428,7 @@ batch and behaves identically in train and eval mode, which suits variable-lengt
 %% md
 ![LayerNorm vs BatchNorm](figures/02_layernorm_vs_batchnorm.png)
 
-*Figure 2.8. Which numbers share one mean and variance. LayerNorm normalizes each token over its features; BatchNorm normalizes each channel over the batch and all positions. Design adapted from Wu & He (2018), Fig. 2.*
+*Figure 2.12. Which numbers share one mean and variance. LayerNorm normalizes each token over its features; BatchNorm normalizes each channel over the batch and all positions.*
 
 %% code
 torch.manual_seed(0)
@@ -457,19 +457,19 @@ $x\,\Phi(x)$ with $\Phi$ the standard normal CDF, is a smooth version of ReLU.
 
 **Why Pre-LN?** In Pre-LN the residual path from input to output is an identity with nothing in the
 way, so every block receives a gradient of similar size. In Post-LN every block's output passes
-through a normalization; Xiong et al. (2020) show that at initialization the parameters near the
-output then receive much larger gradients than the rest, which is why Post-LN Transformers need a
-learning-rate warm-up to train stably. The experiment below compares the gradient norm of each
+through a normalization, and at initialization the parameters near the output then receive much
+larger gradients than the rest. This is why Post-LN Transformers need a learning-rate warm-up to
+train stably. The experiment below compares the gradient norm of each
 block's parameters at initialization in a 12-block stack.
 
 %% md
 ![Pre-LN vs Post-LN](figures/02_pre_vs_post_ln.png)
 
-*Figure 2.9. The residual stream (grey) in a Pre-LN block (left, used by ViT and our SmallViT) and a Post-LN block (right). Design adapted from Xiong et al. (2020), Fig. 1.*
+*Figure 2.13. The residual stream (grey) in a Pre-LN block (left, used by ViT and our SmallViT) and a Post-LN block (right).*
 
-<img src="figures/third_party/d2l/transformer.png" alt="d2l Transformer" width="560">
+<img src="figures/third_party/d2l/transformer.png" alt="encoder-decoder Transformer" width="560">
 
-*The original encoder-decoder Transformer (Post-LN, 'add & norm'); a ViT uses only the encoder stack, with Pre-LN. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 2.14. The original encoder-decoder Transformer, with Post-LN ('add & norm'); a ViT uses only the encoder stack, with Pre-LN.*
 
 %% code
 #| export
@@ -521,9 +521,8 @@ fig.tight_layout()
 With Post-LN the last block receives a gradient about five times larger than each of the other
 eleven, and the others receive about a tenth of what they get under Pre-LN. Pre-LN keeps the
 gradient magnitudes nearly even across depth. With one learning rate for all parameters, Post-LN
-therefore takes steps that are too large for the last block or too small for the rest. This is a
-property at initialization only, but it is the one that decides whether the first steps of training
-are stable.
+therefore takes steps that are too large for the last block or too small for the rest. Training
+starts from exactly this state, so the imbalance decides whether the first updates are stable.
 
 A block preserves the shape `[batch, tokens, dim]`, so blocks can be stacked freely. Its parameter
 count does not depend on the number of tokens: the same weights process 16 or 1,024 tokens.
@@ -550,7 +549,7 @@ print(f"parameters per block: {count_params(block):,} "
 
 ## References
 
-* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, Ch. 11 (attention mechanisms and Transformers). https://d2l.ai
+* A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, Ch. 11 (attention mechanisms and Transformers; §11.2 for Nadaraya–Watson regression as attention). https://d2l.ai
 * S. J. D. Prince. *Understanding Deep Learning*, Ch. 12 (Transformers). MIT Press, 2023.
 * C. M. Bishop, H. Bishop. *Deep Learning: Foundations and Concepts*, Ch. 12. Springer, 2024.
 * A. Vaswani et al. Attention is all you need. *NeurIPS*, 2017.
@@ -558,3 +557,11 @@ print(f"parameters per block: {count_params(block):,} "
 * J. L. Ba, J. R. Kiros, G. E. Hinton. Layer normalization. arXiv:1607.06450, 2016.
 * R. Xiong et al. On layer normalization in the Transformer architecture. *ICML*, 2020.
 * D. Hendrycks, K. Gimpel. Gaussian error linear units (GELUs). arXiv:1606.08415, 2016.
+* J. Devlin, M.-W. Chang, K. Lee, K. Toutanova. BERT: Pre-training of deep bidirectional Transformers for language understanding. *NAACL*, 2019.
+* Z. Liu et al. Swin Transformer: Hierarchical vision Transformer using shifted windows. *ICCV*, 2021.
+* Y. Wu, K. He. Group normalization. *ECCV*, 2018.
+
+**Figures.** Figures 2.2, 2.5, 2.8, 2.9 and 2.14 are from Zhang et al., *Dive into Deep Learning*
+(d2l.ai), CC BY-SA 4.0. Figure 2.1 follows the design of d2l Fig. 10.1.1; Figure 2.4 follows Vaswani
+et al. (2017), Fig. 2; Figure 2.7 follows d2l §10.5; Figure 2.11 follows Bishop & Bishop (2024),
+Fig. 12.10; Figure 2.12 follows Wu & He (2018), Fig. 2; Figure 2.13 follows Xiong et al. (2020), Fig. 1.

@@ -21,9 +21,8 @@ controlled experiments, and how far we can trust the pictures we draw to "explai
 | 08 | Data scale and pre-training |
 
 **How the notebooks fit together.** Code cells that start with `#| export` are collected into the file
-`ie582_tutorial.py` (the idea of `#@save` in *Dive into Deep Learning*, d2l.ai; we use the `nbdev`
-spelling because Colab reserves comments beginning with `#@` for its forms). Every notebook first
-defines things in the open, with explanation, and later notebooks simply `import` them. Nothing in
+`ie582_tutorial.py`. Every notebook first defines things in the open, with explanation, and later
+notebooks simply `import` them. Nothing in
 the tutorial imports a ready-made model, except the pre-trained networks in Notebook 08.
 
 **Running.** Run the setup cell below first. On Google Colab, choose *Runtime → Change runtime type →
@@ -110,7 +109,7 @@ for k, v in environment_info().items():
 %% md
 ## 0.2 The CIFAR-10 dataset
 
-CIFAR-10 (Krizhevsky, 2009) contains 60,000 colour images of size $32 \times 32$ in ten classes,
+CIFAR-10 contains 60,000 colour images of size $32 \times 32$ in ten classes,
 6,000 per class: 50,000 for training and 10,000 for testing. The images are tiny, which makes the
 dataset ideal for teaching: a full training run takes minutes, yet the task is far from trivial
 (humans reach roughly 94% accuracy; a small CNN reaches about 90%).
@@ -184,7 +183,7 @@ show_images(imgs, [CIFAR10_CLASSES[c] for _ in range(4) for c in range(10)], nco
 %% md
 Notice how little information a $32 \times 32$ image carries: a "bird" may be a few dozen pixels,
 the background often dominates, and several classes (cat/dog, automobile/truck, deer/horse) share
-shapes and colours. Keep these examples in mind when we analyse errors in Notebook 07.
+shapes and colours. These are the confusions the error analysis of Notebook 07 returns to.
 
 The classes are balanced, and the per-channel statistics below are the `CIFAR10_MEAN` and
 `CIFAR10_STD` constants we use for standardization.
@@ -202,7 +201,7 @@ print("images per class:", dict(zip(CIFAR10_CLASSES, counts.tolist())))
 A model has *parameters* (weights, learned by gradient descent) and *hyperparameters* (architecture,
 learning rate, number of epochs, ...), chosen by us. Choosing hyperparameters by looking at the test
 accuracy turns the test set into training data for the human in the loop, and the reported number
-becomes optimistic. The standard discipline (Goodfellow et al., 2016, §5.3) is:
+becomes optimistic. The standard discipline is:
 
 * **training set**: fit parameters;
 * **validation set**: compare models, tune hyperparameters, decide when to stop;
@@ -239,14 +238,13 @@ val_counts = np.bincount([train_raw.targets[i] for i in val_ids], minlength=10)
 print("validation images per class:", val_counts.tolist())
 
 %% md
-The random split is not perfectly stratified, but every class has close to 500 validation images,
-which is good enough here.
+The split is random rather than stratified: each class has between 478 and 523 validation images.
 
 ## 0.4 Data augmentation
 
 *Data augmentation* creates new training examples by applying label-preserving transformations to
 existing ones. It encodes prior knowledge about the task: a horizontally mirrored cat is still a
-cat; a cat moved a few pixels is still a cat. We use the standard CIFAR recipe (He et al., 2016):
+cat; a cat moved a few pixels is still a cat. We use the standard CIFAR recipe:
 
 1. **RandomCrop(32, padding=4)**: pad the image with 4 black pixels on each side ($40 \times 40$) and
    crop a random $32 \times 32$ window. The content moves by up to $\pm 4$ pixels in each direction.
@@ -258,7 +256,7 @@ the model rarely sees exactly the same input twice. Validation and test images a
 %% md
 ![Random crop with padding and horizontal flip](figures/00_augmentation.png)
 
-*Figure 0.3. Crop-and-flip augmentation on one training image: pad to 40 x 40 with black pixels, cut a random 32 x 32 window, flip it left-right half of the time. Design adapted from Dive into Deep Learning, §14.1, and Prince, Understanding Deep Learning, Fig. 9.13.*
+*Figure 0.3. Crop-and-flip augmentation on one training image: pad to 40 x 40 with black pixels, cut a random 32 x 32 window, flip it left-right half of the time.*
 
 %% code
 #| export
@@ -347,9 +345,8 @@ else:
 
 %% md
 Look at the black bands along some borders: they come from the zero padding. Each augmented image is
-a slightly translated (and sometimes mirrored) copy of the original. We will remember this when we
-test how the trained models react to translations in Notebook 05: both models have already seen
-small shifts during training.
+a slightly translated (and sometimes mirrored) copy of the original, so both models see small shifts
+during training. This matters for the translation tests of Notebook 05.
 
 ## 0.5 Data loaders
 
@@ -476,8 +473,8 @@ print("unaugmented validation batch: mean", zc.mean(dim=(0, 2, 3)).numpy().round
 On the augmented training batch the mean is clearly negative and the standard deviation above 1.
 The black padding pixels are the reason: a pixel value of 0 becomes $-\mu_c/\sigma_c \approx -2$
 after standardization, far from the bulk of the data. On unaugmented images the statistics are close
-to 0 and 1, as intended. (The mean and standard deviation were computed on the full 50k set, so a
-single batch is not expected to match them exactly.)
+to 0 and 1, as intended; the constants come from all 50k images, so one batch matches them only
+approximately.
 
 ## Summary
 
@@ -492,3 +489,5 @@ single batch is not expected to match them exactly.)
 * I. Goodfellow, Y. Bengio, A. Courville. *Deep Learning*. MIT Press, 2016, §5.3 (validation sets), §7.4 (dataset augmentation).
 * A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §4.2 (image classification datasets), §14.1 (image augmentation). https://d2l.ai
 * K. He, X. Zhang, S. Ren, J. Sun. Deep residual learning for image recognition. *CVPR*, 2016 (the CIFAR augmentation recipe).
+* S. J. D. Prince. *Understanding Deep Learning*. MIT Press, 2023. Figure 0.3 follows the design of d2l §14.1 and of Prince, Fig. 9.13.
+* The `#| export` cells play the role of `#@save` in d2l; the spelling is the one used by nbdev (fast.ai), because Colab reads comments starting with `#@` as form annotations.

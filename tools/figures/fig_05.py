@@ -185,8 +185,7 @@ def fig_pool_aliasing() -> None:
         ax2.set_ylim(0, 4.6)
         ax2.set_xticks(range(6))
         ax2.set_title("max-pool output: " + " ".join(f"{int(v)}" for v in pooled), fontsize=10)
-    fig.suptitle("Aliasing: a 1-px shift of the input is not a shift of the pooled output "
-                 "(after Zhang, 2019, Fig. 4)", y=1.02)
+    fig.suptitle("Aliasing: a 1-px shift of the input is not a shift of the pooled output", y=1.02)
     fig.tight_layout()
     save(fig, "05_pooling_aliasing")
 

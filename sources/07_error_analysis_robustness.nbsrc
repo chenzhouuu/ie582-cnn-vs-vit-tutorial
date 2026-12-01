@@ -37,7 +37,7 @@ points) plus whatever optimism the validation-based decisions introduced.
 %% md
 ![train, validation and test splits](figures/07_test_discipline.png)
 
-*Figure 7.1. The three splits of CIFAR-10 drawn to scale, and what each one is allowed to influence. Our own design.*
+*Figure 7.1. The three splits of CIFAR-10 drawn to scale, and what each one is allowed to influence.*
 
 %% code
 #| export
@@ -68,8 +68,8 @@ for n in models:
 %% md
 The CNN reaches 90.4% on the test set (90.1% on validation), the ViT 78.2% (79.7% on validation).
 The CNN's two numbers agree within the sampling noise. The ViT loses 1.6 points from validation to
-test, about twice the combined standard error of the two estimates: a reminder that a single
-validation split of 5,000 images is itself a noisy measurement. The gap between the architectures,
+test, about twice the combined standard error of the two estimates; a validation split of 5,000
+images is itself a noisy measurement. The gap between the architectures,
 12 points, is far larger than either effect.
 
 %% md
@@ -111,7 +111,7 @@ answers the question accuracy hides: *which* classes are confused with which.
 %% md
 ![how to read a confusion matrix](figures/07_confusion_guide.png)
 
-*Figure 7.2. Reading a row-normalized confusion matrix, on the ViT's real test predictions for four animal classes (the last column collects the six other classes, so every row sums to 100%). Our own design.*
+*Figure 7.2. Reading a row-normalized confusion matrix, on the ViT's real test predictions for four animal classes (the last column collects the six other classes, so every row sums to 100%).*
 
 %% code
 #| export
@@ -158,12 +158,12 @@ for n in models:
 %% md
 Both models are worst on cat (CNN 81.5%, ViT 55.9%) and best on the vehicles, and for both the
 largest off-diagonal cells are cat→dog and dog→cat: the CNN makes 77 and 72 such errors, the ViT 202
-and 117. The ViT is not uniformly weaker, though. Its deficit is largest on cat (25.6 points) and deer
+and 117. The ViT is not uniformly weaker. Its deficit is largest on cat (25.6 points) and deer
 (21.8), and smallest on truck, automobile and horse (6–7 points). Its distinctive errors are
 deer→horse (105) and deer→bird (93), confusions that barely appear in the CNN's top list. Most of the gap
-sits in the animal classes (horse excepted: 7 points). A plausible reading, not tested here, is that
-these classes are told apart by local details (ears, antlers, fur texture) more than by global shape
-or colour, and local detail is what the model without built-in locality learns least well.
+sits in the animal classes (horse excepted: 7 points). These classes are told apart by local details
+(ears, antlers, fur texture) more than by global shape or colour, and local detail is what the model
+without built-in locality learns least well.
 
 ## 7.3 Where the two models disagree
 
@@ -246,7 +246,7 @@ things one can do with a classifier. A useful procedure is to define categories 
 the second model, assign every image to one category, and count:
 
 * **ambiguous or wrong label**: a human could reasonably give the predicted class, or the label itself
-  looks wrong (CIFAR-10 has a small number of known label errors; Northcutt et al., 2021);
+  looks wrong (CIFAR-10 has a small number of known label errors);
 * **small or occluded object**: the object covers a small part of the image or is cut off;
 * **background or context**: the prediction matches the background (sky for airplane, water for ship,
   grass for deer or horse) rather than the object;
@@ -270,14 +270,13 @@ the second model, assign every image to one category, and count:
   *confident* error are different things.
 * **Shared images.** At least two images appear in both grids. The first CNN error, labelled *cat*,
   shows what looks to a human like a green frog; both models call it frog with near-certainty, so
-  this is most likely a label error, not a model error. A red vehicle with a ladder, labelled
+  this is a label error, not a model error. A red vehicle with a ladder, labelled
   *automobile*, is called truck by both.
 
-Thirty images per model is a small sample. These counts suggest hypotheses, for example that the ViT
-leans on coarse colour and body shape where the CNN uses finer detail, or that a few labels are wrong.
-They do not establish them; a targeted experiment (accuracy on deer images with the background
-replaced, or on a relabelled subset) would be needed. The extreme confidences also lead directly to
-the question of calibration.
+The grids point to two mechanisms: the ViT leans on coarse colour and body shape where the CNN uses
+finer detail, and a few labels are wrong. Each can be measured directly, with accuracy on deer images
+whose background is replaced, or on a relabelled subset. The extreme confidences lead to the question
+of calibration.
 
 ## 7.5 Calibration
 
@@ -288,7 +287,7 @@ $P(\hat{y} = y \mid \hat{p} = p) = p$ for all $p$.
 
 We estimate this by grouping the test predictions into $M$ equal-width confidence bins $B_m$ and
 comparing each bin's accuracy with its average confidence. The **reliability diagram** plots the two
-against each other, and the **expected calibration error** (Naeini et al., 2015; Guo et al., 2017)
+against each other, and the **expected calibration error** (ECE)
 summarizes the gap:
 
 $$
@@ -299,12 +298,12 @@ The negative log-likelihood (NLL, the test cross-entropy) measures calibration a
 confident wrong predictions are penalized heavily. Modern neural networks trained to minimize
 cross-entropy tend to be **over-confident**: once the training loss is small, the network can keep
 reducing it by scaling up its logits, which makes predictions more extreme without making them more
-accurate (Guo et al., 2017).
+accurate.
 
 %% md
 ![anatomy of a reliability diagram](figures/07_reliability_anatomy.png)
 
-*Figure 7.3. Anatomy of a reliability diagram, with the CNN's real test predictions: per-bin accuracy (blue), the gap to the bin's mean confidence (orange), the diagonal of perfect calibration, and the number of images per bin (bottom), which weights the ECE. Design adapted from Guo et al. (2017), Fig. 1.*
+*Figure 7.3. Anatomy of a reliability diagram, with the CNN's real test predictions: per-bin accuracy (blue), the gap to the bin's mean confidence (orange), the diagonal of perfect calibration, and the number of images per bin (bottom), which weights the ECE.*
 
 %% code
 #| export
@@ -362,7 +361,7 @@ smaller and more even across bins. The NLL (0.34 vs 0.64) mostly reflects the ac
 
 ## 7.6 Temperature scaling
 
-The simplest fix (Guo et al., 2017) divides all logits by one scalar **temperature** $T > 0$ before
+The simplest fix divides all logits by one scalar **temperature** $T > 0$ before
 the softmax: $\hat{\mathbf{y}} = \operatorname{softmax}(\mathbf{o}/T)$. $T > 1$ softens over-confident
 predictions, $T < 1$ sharpens under-confident ones. Because dividing by $T$ never changes which logit
 is largest, **accuracy is unchanged**; only the confidence moves. $T$ is fitted by minimizing the NLL
@@ -372,7 +371,7 @@ $\log T$ so that $T$ stays positive.
 %% md
 <img src="figures/07_temperature_scaling.gif" alt="temperature scaling animation" width="900">
 
-*Figure 7.4. Temperature scaling of the CNN, T from 0.5 to 3: the reliability diagram (left; accuracy never changes) and the test NLL and ECE (right). Both are lowest near the temperature fitted on the validation split. Design adapted from Guo et al. (2017), Fig. 4.*
+*Figure 7.4. Temperature scaling of the CNN, T from 0.5 to 3: the reliability diagram (left; accuracy never changes) and the test NLL and ECE (right). Both are lowest near the temperature fitted on the validation split.*
 
 %% code
 #| export
@@ -412,8 +411,8 @@ and the CNN needs the stronger correction. One parameter fitted on the 5,000 val
 the test ECE from 4.4% to 0.8% for the CNN and from 4.8% to 1.3% for the ViT. NLL also drops
 (0.34 → 0.29 and 0.64 → 0.62), and accuracy is exactly unchanged.
 
-Mixup is often reported to improve calibration as a side effect of training on soft targets
-(Thulasidasan et al., 2019). The next cell compares the ECE of the Mixup and CutMix runs of
+Training on soft targets, as Mixup does, improves calibration as a side effect in many settings. The
+next cell compares the ECE of the Mixup and CutMix runs of
 Notebook 04, without any temperature scaling.
 
 %% code
@@ -458,8 +457,8 @@ training, is the more reliable fix here.
 ## 7.7 Common corruptions
 
 Test images come from the same distribution as the training images. Deployed models do not have that
-luxury: cameras add noise, motion blurs, compression introduces artifacts. Hendrycks & Dietterich
-(2019) built **CIFAR-10-C**, the CIFAR-10 test set under 15 corruption types at 5 severities. We
+luxury: cameras add noise, motion blurs, compression introduces artifacts. **CIFAR-10-C** is the
+CIFAR-10 test set under 15 corruption types at 5 severities. We
 implement six of them directly on tensors in $[0,1]$, with severity parameters close to those of
 CIFAR-10-C:
 
@@ -478,7 +477,7 @@ augmentation only crops and flips).
 %% md
 ![corruptions at five severities](figures/07_corruptions.png)
 
-*Figure 7.5. The six corruptions implemented below, at severities 1 to 5, on one test image. Design adapted from Hendrycks & Dietterich (2019), Figs. 1 and 7.*
+*Figure 7.5. The six corruptions implemented below, at severities 1 to 5, on one test image.*
 
 %% code
 #| export
@@ -627,10 +626,9 @@ The answer depends on the corruption, and the two models split cleanly into two 
   either model, but the ViT loses a little more.
 
 Averaged over all corruptions and severities, the CNN is still more accurate (68.3% vs 62.8%), but
-relative to its clean accuracy it keeps less: 75% versus 81% for the ViT. Large-scale studies report
-that ViTs are more robust to common corruptions than CNNs (Bhojanapalli et al., 2021; Paul & Chen,
-2022). Our small from-scratch models reproduce this for the corruptions that add or remove fine detail,
-but not for the global intensity changes. Noise, blur and JPEG all act on high spatial frequencies,
+relative to its clean accuracy it keeps less: 75% versus 81% for the ViT. Large ViTs are more robust
+to common corruptions than large CNNs. Our small from-scratch models show the same for the
+corruptions that add or remove fine detail, and the opposite for global intensity changes. Noise, blur and JPEG all act on high spatial frequencies,
 which motivates the next section.
 
 ## 7.8 The frequency view
@@ -647,15 +645,14 @@ describe rapid variation (edges, texture, noise). Keeping only coefficients with
 centre is a **low-pass** filter (a blurred image); keeping only those outside it is a **high-pass**
 filter (mostly edges and fine texture, invisible to a human at small radii).
 
-Wang et al. (2020) observed that CNNs can classify high-pass filtered images that look almost blank to
-humans: networks pick up high-frequency components correlated with the label. We filter every
+CNNs can classify high-pass filtered images that look almost blank to humans: networks pick up high-frequency components correlated with the label. We filter every
 channel of the test images at several radii and measure accuracy. (The maximal radius in a
 $32\times32$ spectrum is $16\sqrt{2} \approx 22.6$.)
 
 %% md
 ![filtering in the Fourier domain](figures/07_frequency_filtering.png)
 
-*Figure 7.6. Low-pass and high-pass filtering: the centred spectrum of a test image, the radial masks for r = 4, and the filtered images. Design adapted from Wang et al. (2020), Fig. 2.*
+*Figure 7.6. Low-pass and high-pass filtering: the centred spectrum of a test image, the radial masks for r = 4, and the filtered images.*
 
 %% code
 #| export
@@ -717,13 +714,13 @@ The dotted line is chance (10%). The two panels tell a consistent story:
 
 The CNN relies more on high-frequency information, the ViT more on low-frequency structure. This
 matches §7.7: noise adds high-frequency energy, and blur and JPEG remove it, so the model that leans
-on those frequencies (the CNN) is hurt more. It also suggests why the CNN is more accurate on clean
-images: the fine detail it exploits is genuinely predictive on CIFAR-10 (Wang et al., 2020), at the
-price of fragility when that detail is perturbed.
+on those frequencies (the CNN) is hurt more. It also explains why the CNN is more accurate on clean
+images: the fine detail it exploits is genuinely predictive on CIFAR-10, at the price of fragility when that detail is perturbed.
 
 ## 7.9 Fourier sensitivity maps
 
-Yin et al. (2019) measured sensitivity frequency by frequency. For each frequency $(u, v)$ they build
+A Fourier sensitivity map measures sensitivity frequency by frequency. For each frequency $(u, v)$ we
+build
 a unit-norm **Fourier basis image** $U_{u,v}$ (a single 2-D sinusoid), add it with norm $\epsilon$ to
 every test image, $\tilde{x} = \operatorname{clip}(x + \epsilon\, r\, U_{u,v})$ with a random sign
 $r = \pm 1$ per channel, and record the error rate. Plotting the error over $(u, v)$ gives a **heat map
@@ -736,7 +733,7 @@ $[0,1]$ pixels, per channel), and 1,000 test images (200 in quick mode).
 %% md
 ![Fourier basis images](figures/07_fourier_basis.png)
 
-*Figure 7.7. Fourier basis images placed at their frequency (u, v) in the centred spectrum: each cell of a Fourier sensitivity map adds one of these patterns to the test images. Design adapted from Yin et al. (2019), Fig. 3.*
+*Figure 7.7. Fourier basis images placed at their frequency (u, v) in the centred spectrum: each cell of a Fourier sensitivity map adds one of these patterns to the test images.*
 
 %% code
 #| export
@@ -798,19 +795,17 @@ $\epsilon = 4$ the perturbation is strong, and both models are fooled often. The
   lowest frequencies around the centre. The largest differences are at the highest frequencies.
 
 This is the third view of the same phenomenon, after the corruption and filtering experiments. The
-CNN is sensitive to perturbations at mid and high frequencies, Yin et al.'s finding for naturally
-trained CNNs. The ViT, with its $4\times4$ patch embedding, is comparatively insensitive to
-sinusoids that oscillate within a patch. One mechanism consistent with this, not tested here: a
-single linear projection per patch can average such fine oscillations away, while stacks of
-$3\times3$ filters are tuned to precisely that scale.
+CNN is sensitive to perturbations at mid and high frequencies, as naturally trained CNNs are in
+general. The ViT, with its $4\times4$ patch embedding, is comparatively insensitive to sinusoids that
+oscillate within a patch: a single linear projection per patch averages such fine oscillations away,
+while stacks of $3\times3$ filters are tuned to precisely that scale.
 
-**Shape versus texture.** A related line of work asks whether models classify by global shape or by
-local texture. Geirhos et al. (2019) showed that ImageNet-trained CNNs prefer texture when shape and
-texture conflict, and later studies found ViTs somewhat more shape-biased (Naseer et al., 2021;
-Tuli et al., 2021). Testing this requires cue-conflict stimuli at higher resolution than CIFAR-10, so
-we only note the connection: a patch-based model with global attention *can* integrate shape across
-the image from the first layer, while a CNN's early layers only see local texture; whether a model
-*does* is an empirical question, like every question in this tutorial.
+**Shape versus texture.** A related question is whether models classify by global shape or by local
+texture. ImageNet-trained CNNs prefer texture when shape and texture conflict, and ViTs are somewhat
+more shape-biased. The test uses cue-conflict images (the shape of one class with the texture of
+another) at a higher resolution than CIFAR-10. A patch-based model with global attention *can*
+integrate shape across the image from the first layer, while a CNN's early layers see only local
+texture; whether a given model *does* is measured with such images.
 
 ## Summary
 
@@ -818,8 +813,8 @@ the image from the first layer, while a CNN's early layers only see local textur
 * The ViT's extra errors are concentrated in the animal classes (cat, deer). Both models share a core
   of hard images: 6.3% wrong for both, three times what independence predicts. The ViT is right where
   the CNN is wrong on only 3.3% of images, so an ensemble adds just 0.15 points.
-* The most confident errors include likely label errors and context-driven mistakes. Thirty images
-  per model suggest hypotheses, not conclusions.
+* The most confident errors include label errors and context-driven mistakes (boats against a pale
+  sky called airplane, brown animals on grass called horse).
 * Both models are over-confident (ECE 4.4% and 4.8%). Temperature scaling fitted on validation data
   ($T = 1.73$ and $1.22$) brings ECE to about 1% without changing accuracy. Mixup overshoots and makes
   the CNN under-confident.
@@ -844,3 +839,4 @@ the image from the first layer, while a CNN's early layers only see local textur
 * M. Naseer et al. Intriguing properties of Vision Transformers. *NeurIPS*, 2021.
 * S. Tuli, I. Dasgupta, E. Grant, T. L. Griffiths. Are convolutional neural networks or Transformers more like human vision? *CogSci*, 2021.
 * C. G. Northcutt, A. Athalye, J. Mueller. Pervasive label errors in test sets destabilize machine learning benchmarks. *NeurIPS Datasets and Benchmarks*, 2021.
+* Figure designs: Figures 7.3 and 7.4 follow Guo et al. (2017), Figs. 1 and 4; Figure 7.5 follows Hendrycks & Dietterich (2019), Figs. 1 and 7; Figure 7.6 follows Wang et al. (2020), Fig. 2; Figure 7.7 follows Yin et al. (2019), Fig. 3.

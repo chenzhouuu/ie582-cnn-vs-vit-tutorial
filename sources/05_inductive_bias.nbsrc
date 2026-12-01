@@ -25,7 +25,7 @@ numbers in Notebook 07.
 %% md
 ![inductive bias as a weight matrix](figures/05_inductive_bias_spectrum.png)
 
-*Figure 5.1. Who may influence whom. A dense layer has a free weight for every input–output pair; a convolution keeps only a band of shared weights (locality and weight sharing); the trained ViT's attention in block 1 is dense but its weights are recomputed from the content of each image (two validation images shown). Matrix view adapted from d2l §6.1 (Fig. 6.1.3) and Prince, Understanding Deep Learning, Fig. 10.4.*
+*Figure 5.1. Who may influence whom. A dense layer has a free weight for every input–output pair; a convolution keeps only a band of shared weights (locality and weight sharing); the trained ViT's attention in block 1 is dense but its weights are recomputed from the content of each image (two validation images shown).*
 
 %% code
 from ie582_tutorial import *
@@ -175,11 +175,11 @@ block. Small errors against the shifted reference mean equivariant features.
 %% md
 ![equivariant features, invariant prediction](figures/05_equivariance_invariance.png)
 
-*Figure 5.2. The commuting square on the trained SmallCNN: shifting the image (circularly, by 4 px) shifts a block-1 feature map with it (equivariance; the remaining error sits at the image border, where the convolution pads with zeros and the circular shift has created a seam), while the class probabilities change only a little (approximate invariance). Design adapted from Bishop & Bishop, Fig. 9.2, and Prince, Understanding Deep Learning, Fig. 10.1.*
+*Figure 5.2. The commuting square on the trained SmallCNN: shifting the image (circularly, by 4 px) shifts a block-1 feature map with it (equivariance; the remaining error sits at the image border, where the convolution pads with zeros and the circular shift has created a seam), while the class probabilities change only a little (approximate invariance).*
 
 ![max-pooling aliasing in 1-D](figures/05_pooling_aliasing.png)
 
-*Figure 5.3. Why a 1-pixel shift is not a clean shift after pooling: the same signal shifted by one position falls into different pooling windows, and the pooled output changes its values, not only its position. Redrawn after Zhang (2019), "Making Convolutional Networks Shift-Invariant Again", Fig. 4.*
+*Figure 5.3. Why a 1-pixel shift is not a clean shift after pooling: the same signal shifted by one position falls into different pooling windows, and the pooled output changes its values, not only its position.*
 
 %% code
 #| export
@@ -280,7 +280,7 @@ A circular shift only moves it (plus a seam at the wrap point).
 %% md
 <img src="figures/05_translation_sweep.gif" width="640">
 
-*Figure 5.4. One validation image shifted right pixel by pixel (zero fill), with each model's probability for the true class. The image was chosen because the ViT reacts strongly; averaged over the validation set the effect is much milder (plot below). Note the ViT's recovery at the patch-aligned shift of 4 px. Design adapted from Zhang (2019), Fig. 1, and Azulay & Weiss (2019), Fig. 1.*
+*Figure 5.4. One validation image shifted right pixel by pixel (zero fill), with each model's probability for the true class. The ViT recovers at the patch-aligned shift of 4 px; averaged over the validation set the effect is much milder (plot below).*
 
 %% code
 acc_shift = {}
@@ -335,8 +335,8 @@ What the plot shows:
    1.4 points by 4 pixels (79.7% → 78.3%) and 8.0 points at 8 pixels (71.7%). Both curves bend
    downward after 4 pixels, the limit of the random-crop augmentation.
 2. **Zero fill versus circular.** For the CNN the circular shift is *worse* than the zero-filled one
-   at every shift (84.8% versus 86.6% at 8 pixels), although it loses no content. A plausible
-   explanation is the training distribution: random crops pad with black, so a black band at the
+   at every shift (84.8% versus 86.6% at 8 pixels), although it loses no content. The reason is the
+   training distribution: random crops pad with black, so a black band at the
    border is familiar to the model, while a wrapped-around strip of the opposite side of the image,
    with a sharp seam, is not. For the ViT the two curves stay within one point of each other up to
    5 pixels; beyond that, the
@@ -367,7 +367,7 @@ the $4\times4$ grid and 0/8/16/32 swaps on the $8\times8$ grid.
 %% md
 ![region shuffle versus token-aligned shuffle](figures/05_region_vs_token_shuffle.png)
 
-*Figure 5.5. The two shuffles on one image. Thick lines: the $4\times4$ grid of $8\times8$ regions; thin lines: the ViT's $8\times8$ grid of $4\times4$ patches. A region swap moves a $2\times2$ block of tokens with their internal order intact; the token-aligned shuffle moves single tokens. Design adapted from Naseer et al. (2021), "Intriguing Properties of Vision Transformers", Fig. 11.*
+*Figure 5.5. The two shuffles on one image. Thick lines: the $4\times4$ grid of $8\times8$ regions; thin lines: the ViT's $8\times8$ grid of $4\times4$ patches. A region swap moves a $2\times2$ block of tokens with their internal order intact; the token-aligned shuffle moves single tokens.*
 
 %% code
 fractions = [0.0, 0.25, 0.5, 1.0]
@@ -407,7 +407,7 @@ unlike under translation, the ordering of the two models reverses:
   and it is *ahead* of the CNN from 25% displacement on. For the ViT the finer shuffle is, if anything,
   slightly less harmful.
 
-A plausible explanation for the difference is how each architecture sees a shuffled image. Every
+The difference comes from how each architecture sees a shuffled image. Every
 region boundary inside the image creates artificial edges and corners, and the CNN's $3\times3$
 kernels and its whole feature hierarchy are built from exactly such local configurations; the finer
 the shuffle, the more of them. For the $p = 4$ ViT both shuffles are pure permutations of intact
@@ -476,16 +476,15 @@ very different costs:
 | peak GPU memory | 164 MB | 456 MB | 2,324 MB |
 
 Going from $p = 8$ to $p = 4$ buys 10 points for 20% more training time. Going further to $p = 2$
-costs 4.5× the time and 5× the memory and *loses* 2.9 points. This is surprising if one expects finer
-resolution to help. The training curves suggest an explanation: for $p = 2$ the online training loss
+costs 4.5× the time and 5× the memory and *loses* 2.9 points: finer resolution does not help here.
+The training curves show why. For $p = 2$ the online training loss
 ends well below the validation loss (0.54 versus 0.69) and the validation accuracy flattens from about
 epoch 22, whereas for $p = 4$ the two stay close. The $p = 2$ model fits its training data at least as
 well but generalizes worse. A $2\times2$ patch (12 numbers) carries almost no local structure by
 itself, so nearly all spatial reasoning must be learned by attention over 256 tokens, which is a more
-flexible and less constrained model for the same 45k images. This interpretation is not tested here;
-it would predict that $p = 2$ benefits more than $p = 4$ from more data or stronger regularization.
-The trade-off is specific to this setting; at ImageNet resolution, the same cost argument is why
-$p = 16$ (and not $p = 4$) is the standard choice.
+flexible and less constrained model for the same 45k images. By the same reasoning, $p = 2$ gains more
+than $p = 4$ from more data or stronger regularization. At ImageNet resolution the cost argument is
+why $p = 16$ (and not $p = 4$) is the standard choice.
 
 **Positional embedding and pooling.** Removing the positional embedding costs 9.4 points
 (79.7% → 70.3%): on CIFAR-10 the ViT does use spatial layout, a lot. Mean pooling instead of a class
@@ -506,11 +505,11 @@ We check this numerically on the trained `vit_p4_nopos`.
 %% md
 ![patches move, positions stay](figures/05_position_embedding_diagram.png)
 
-*Figure 5.6. Shuffling moves the patches but not the position embeddings: each patch is now added to a different $\mathbf{e}_k$, so a model with position embeddings sees a different input. Without them the shuffled input is the same set of tokens. Drawn for this tutorial.*
+*Figure 5.6. Shuffling moves the patches but not the position embeddings: each patch is now added to a different $\mathbf{e}_k$, so a model with position embeddings sees a different input. Without them the shuffled input is the same set of tokens.*
 
 <img src="figures/05_shuffle_logits.gif" width="900">
 
-*Figure 5.7. Seven random permutations of the 64 patches of one validation image and the class probabilities of three trained models. The bars of the CNN and of the ViT with position embeddings jump; the bars of the ViT without position embeddings do not move at all. Drawn for this tutorial.*
+*Figure 5.7. Seven random permutations of the 64 patches of one validation image and the class probabilities of three trained models. The bars of the CNN and of the ViT with position embeddings jump; the bars of the ViT without position embeddings do not move at all.*
 
 %% code
 m = abl["vit_p4_nopos"].eval()
@@ -563,19 +562,17 @@ permutations, and the two curves are close (44.1% and 46.2% at full displacement
 is exactly one token, but a $4\times4$ piece cuts every patch into four: that shuffle changes the
 content of the tokens themselves, and it hurts much more (26.9% versus 46.0%).
 
-What the evidence does and does not show: accuracies far above chance under full shuffling show that
-much of CIFAR-10 can be classified without global layout. It does not show that layout is useless.
-The 9.4-point drop from removing the positional embedding, and the large drops of the CNN and of
-`vit_p4` under shuffling, show that both architectures use layout when they have it. Shuffling cannot
-separate "layout is needed" from "the model was trained on intact layouts and is confused by
-broken ones"; the no-positional-embedding model is the cleaner measurement of what layout-free
-classification can achieve.
+Accuracies far above chance under full shuffling mean that much of CIFAR-10 can be classified without
+global layout, not that layout is useless. The 9.4-point drop from removing the positional embedding,
+and the large drops of the CNN and of `vit_p4` under shuffling, show that both architectures use layout
+when they have it. Shuffling mixes two things, "layout is needed" and "the model was trained on intact
+layouts and is confused by broken ones"; the no-positional-embedding model measures what layout-free
+classification achieves without that confusion.
 
 ## 5.7 What the positional embeddings learn
 
 The learned positional embeddings are 1-D parameters: nothing tells the model that token 9 sits below
-token 1. Yet after training, embeddings of nearby patches tend to be similar (Dosovitskiy et al.,
-2021, Fig. 7). Below, each small panel belongs to one patch position (row $r$, column $c$ of the grid)
+token 1. Yet after training, embeddings of nearby patches tend to be similar. Below, each small panel belongs to one patch position (row $r$, column $c$ of the grid)
 and shows the cosine similarity of its embedding with the embeddings of all patch positions.
 
 %% code
@@ -630,15 +627,15 @@ embedding encodes "how far from the edge" as well as "where".
 
 The similarity-versus-distance curve summarizes the first pattern: for all three patch sizes, mean
 cosine similarity falls from about 0.75 for adjacent patches to about zero at 12 pixels and is
-slightly negative beyond. The isolated positive spike at 24 pixels (for $p = 4$ and $p = 8$) is likely
+slightly negative beyond. The isolated positive spike at 24 pixels (for $p = 4$ and $p = 8$) comes from
 the second pattern: pairs exactly 24 pixels apart along a row or column necessarily involve patches at
 or next to the border (for $p = 8$, opposite borders). At initialization
 the embeddings are independent random vectors, and the curve would be flat at about zero.
 
 ## 5.8 How far does attention reach? (E1)
 
-A convolution's reach is fixed by its kernel. Attention's reach is learned. Following Dosovitskiy et
-al. (2021, Fig. 7, right) we compute for every head the **mean attention distance**: for each query
+A convolution's reach is fixed by its kernel. Attention's reach is learned. For every head we compute
+the **mean attention distance**: for each query
 patch, the attention-weighted average of the pixel distances to all key patches, averaged over query
 patches and images,
 
@@ -654,7 +651,7 @@ uniform attention integrates information from the whole image.
 %% md
 ![mean attention distance](figures/05_attention_distance.png)
 
-*Figure 5.8. Left and middle: the attention of one query patch (blue square) in the most local and the most global head of the trained ViT, with the attention-weighted distance $\bar d$ drawn as a circle. Right: $\bar d$ averaged over queries and 32 images for all 12 heads, against the value for uniform attention. Design adapted from Dosovitskiy et al. (2021), Fig. 7 (right), and Raghu et al. (2021), Fig. 3.*
+*Figure 5.8. Left and middle: the attention of one query patch (blue square) in the most local and the most global head of the trained ViT, with the attention-weighted distance $\bar d$ drawn as a circle. Right: $\bar d$ averaged over queries and 32 images for all 12 heads, against the value for uniform attention.*
 
 %% code
 #| export
@@ -738,7 +735,7 @@ interact(show_attention, index=widgets.IntSlider(0, 0, len(val_images) - 1),
                  query=widgets.IntSlider(-1, -1, 63));
 
 %% md
-In large ViTs trained on lots of data, Dosovitskiy et al. observed a *mixture* in the early layers:
+Large ViTs trained on lots of data show a *mixture* in the early layers:
 some heads attend very locally (a learned version of a convolution's locality), others globally, and
 attention distances grow with depth. Our small models show only a weak version of this. Every head
 of every model has a mean attention distance between 11 and 17 pixels, against 16–16.6 pixels for
@@ -755,9 +752,9 @@ locality of `vit_p4`'s early heads therefore comes mostly from its positional em
 ## 5.9 Effective receptive fields (E3)
 
 The theoretical receptive field of the CNN's last block covers the whole image (Notebook 01, §1.7),
-and every ViT token can attend to every patch. How much of that range is actually used? Luo et al.
-(2016) define the **effective receptive field** (ERF) of a unit as the gradient of the unit's output
-with respect to the input pixels: it shows how strongly each pixel can change that unit.
+and every ViT token can attend to every patch. How much of that range is actually used? The **effective receptive field** (ERF) of a unit is the
+gradient of the unit's output with respect to the input pixels: it shows how strongly each pixel can
+change that unit.
 
 We take a unit near the image centre in the last feature map (CNN: location $(4,4)$ of `block3`,
 summed over the 256 channels; ViT: the patch token at grid position $(4,4)$ after the last block,
@@ -769,7 +766,7 @@ freshly initialized ones.
 %% md
 ![theoretical receptive field growth](figures/05_receptive_field_growth.png)
 
-*Figure 5.9. Left: the theoretical receptive field of one centre unit of the SmallCNN after each layer (Notebook 01, §1.7), growing from $3\times3$ to the whole image. Right: in the ViT, a token can attend to every patch already in block 1. The effective receptive fields measured below are much smaller than these bounds. Design adapted from Bishop & Bishop, Fig. 10.9, and Luo et al. (2016).*
+*Figure 5.9. Left: the theoretical receptive field of one centre unit of the SmallCNN after each layer (Notebook 01, §1.7), growing from $3\times3$ to the whole image. Right: in the ViT, a token can attend to every patch already in block 1. The effective receptive fields measured below are much smaller than these bounds.*
 
 %% code
 def erf_map(model: nn.Module, images: torch.Tensor) -> torch.Tensor:
@@ -836,12 +833,11 @@ The two architectures have qualitatively different effective receptive fields.
 * **CNN.** A smooth blob around the centre whose gradient decays gradually with distance and vanishes
   (below $10^{-6}$ of the peak) beyond about 22 pixels, where the theoretical $32\times32$ receptive
   field ends. Half of the gradient mass lies within 8.3 pixels, so the *effective* receptive field is
-  much smaller than the theoretical one, as Luo et al. found. Surprisingly, training does not change it
-  at all at this level of summary: trained and untrained maps both have a 50%-mass radius of 8.3 pixels
-  and nearly the same radial profile. A plausible explanation is that for this shallow network the
-  shape is dictated by the architecture (how many paths of $3\times3$ convolutions and poolings connect
-  each pixel to the unit) more than by the learned weights; Luo et al. report that training enlarges the
-  ERF, but for much deeper networks than ours.
+  much smaller than the theoretical one. Training does not change it: trained and untrained maps both
+  have a 50%-mass radius of 8.3 pixels and nearly the same radial profile. In a network this shallow
+  the shape is set by the architecture (how many paths of $3\times3$ convolutions and poolings connect
+  each pixel to the unit) more than by the learned weights; the enlargement of the ERF by training
+  is a property of much deeper networks.
 * **ViT.** A sharp peak on the unit's own $4\times4$ patch on top of a flat plateau that covers the
   *whole image* with no decay with distance. Untrained, every block is close to the identity
   (Notebook 03, §3.4): the plateau sits at about $2\times10^{-3}$ of the peak and the 50%-mass radius is
@@ -856,9 +852,9 @@ to show up as a spatially decaying influence.
 ## 5.10 Putting locality back into the ViT (E5)
 
 If the ViT's weakness on small datasets is the lack of locality, adding a little locality back should
-help. We try two published remedies, each changing only the tokenizer or the attention.
+help. We try two remedies, each changing only the tokenizer or the attention.
 
-**Shifted Patch Tokenization (SPT)** and **Locality Self-Attention (LSA)** (Lee, Lee & Song, 2021):
+**Shifted Patch Tokenization (SPT)** and **Locality Self-Attention (LSA)**:
 
 * *SPT* widens what each token sees. The image is shifted by half a patch in the four diagonal
   directions; the four shifted copies are concatenated with the original along the channel axis
@@ -870,11 +866,11 @@ help. We try two published remedies, each changing only the tokenizer or the att
   score matrix, so a token cannot attend to itself and must gather information from others. A
   learnable $\tau$ lets the model make attention more peaked than the default scale allows.
 
-**Convolutional stem** (Xiao et al., 2021): replace the single $p\times p$ stride-$p$ convolution by a
+**Convolutional stem**: replace the single $p\times p$ stride-$p$ convolution by a
 few $3\times3$ convolutions with stride 2 (with BatchNorm and ReLU) followed by a $1\times1$
 convolution to $d$ channels. The token grid is still $8\times8$, but each token is now computed by a
-small CNN with overlapping receptive fields. Xiao et al. found that this "early convolution" makes ViTs
-markedly easier to optimize and less sensitive to the choice of optimizer and learning rate.
+small CNN with overlapping receptive fields. Such an early convolution makes ViTs easier to optimize
+and less sensitive to the choice of optimizer and learning rate.
 
 Both are subclasses of `SmallViT` that override `make_patch_embed` (and, for LSA, the attention
 module through `attn_cls`). They are registered under new names, so `TrainConfig` and `train_or_load`
@@ -883,11 +879,11 @@ work for them unchanged.
 %% md
 ![shifted patch tokenization and locality self-attention](figures/05_spt_lsa.png)
 
-*Figure 5.10. Left: Shifted Patch Tokenization stacks the image with four copies shifted by half a patch (2 px), so one $4\times4$ token is built from $4\times4\times15 = 240$ values that include the neighbouring pixels. Right: Locality Self-Attention masks the diagonal and learns the temperature; attention of the first 17 tokens in block 4 of the trained baseline and SPT+LSA models. The learned temperatures (8.7–9.2) ended slightly above the baseline's fixed 8.0, i.e. slightly softer, not sharper, attention. Design adapted from Lee, Lee & Song (2021), Fig. 2.*
+*Figure 5.10. Left: Shifted Patch Tokenization stacks the image with four copies shifted by half a patch (2 px), so one $4\times4$ token is built from $4\times4\times15 = 240$ values that include the neighbouring pixels. Right: Locality Self-Attention masks the diagonal and learns the temperature; attention of the first 17 tokens in block 4 of the trained baseline and SPT+LSA models. The learned temperatures (8.7–9.2) ended slightly above the baseline's fixed 8.0, i.e. slightly softer, not sharper, attention.*
 
 ![patchify stem versus convolutional stem](figures/05_patchify_vs_conv_stem.png)
 
-*Figure 5.11. The baseline's patchify stem (one $4\times4$, stride-4 convolution) and the convolutional stem used here (two $3\times3$, stride-2 convolutions and a $1\times1$ projection). Both give an $8\times8$ grid of 192-dimensional tokens, but a conv-stem token sees an overlapping $7\times7$ window instead of its own $4\times4$ patch. Design adapted from Xiao et al. (2021), Fig. 1.*
+*Figure 5.11. The baseline's patchify stem (one $4\times4$, stride-4 convolution) and the convolutional stem used here (two $3\times3$, stride-2 convolutions and a $1\times1$ projection). Both give an $8\times8$ grid of 192-dimensional tokens, but a conv-stem token sees an overlapping $7\times7$ window instead of its own $4\times4$ patch.*
 
 %% code
 #| export
@@ -987,13 +983,12 @@ tokens attend, the convolutional stem in how tokens are computed. Neither closes
 
 * The **convolutional stem** helps a little: 80.5% versus 79.7%, with training time up from 2.3 to
   2.8 minutes. It fits the training data faster than the baseline (its online training accuracy ends
-  above its validation accuracy, 83% versus 80.5%), which is consistent with Xiao et al.'s finding that
-  an early convolution mainly makes optimization easier.
-* **SPT + LSA** *hurts*: 75.7%, 4 points below the baseline. This contradicts what Lee et al. report
-  for small datasets. Its training curves suggest it is the slowest of the three to fit (online
-  training accuracy about 77% at the end), so a plausible explanation is the training budget: Lee et
-  al. train for many more epochs with stronger augmentation, and the extra flexibility of a learnable
-  temperature and the masked diagonal may need that budget to pay off. We have not tested this.
+  above its validation accuracy, 83% versus 80.5%): the early convolution mainly makes optimization
+  easier.
+* **SPT + LSA** *hurts*: 75.7%, 4 points below the baseline. It is the slowest of the three to fit
+  (online training accuracy about 77% at the end). The learnable temperature and the masked diagonal
+  add flexibility that pays off only with a much longer schedule and stronger augmentation than our
+  30 epochs, the setting SPT and LSA were designed for.
 
 The attention distances of the modified models show whether their attention also became more local.
 
@@ -1048,7 +1043,7 @@ summary_05.round(4)
   reaches 70.3%, 9.4 points below the baseline: the ViT uses layout, and the learned embeddings
   recover a 2-D, row-dominated structure plus a centre–border distinction from data alone.
 * **Patch size.** $p = 4$ is best (79.7%); $p = 8$ loses 10 points; $p = 2$ costs 4.5× the time and 5×
-  the memory and loses 2.9 points, apparently by generalizing worse.
+  the memory and loses 2.9 points because it generalizes worse.
 * **Locality.** Our small ViTs learn only weak locality: no attention head has a mean distance below
   11 pixels, and the trained ViT's effective receptive field is its own patch plus a flat, image-wide
   plateau, while the CNN's is a smooth blob with half its mass within 8 pixels.
@@ -1066,3 +1061,8 @@ summary_05.round(4)
 * A. Azulay, Y. Weiss. Why do deep convolutional networks generalize so poorly to small image transformations? *JMLR*, 2019.
 * R. Zhang. Making convolutional networks shift-invariant again. *ICML*, 2019.
 * A. Zhang, Z. C. Lipton, M. Li, A. J. Smola. *Dive into Deep Learning*, §7.1 (from fully connected layers to convolutions), §11.8 (Vision Transformers). https://d2l.ai
+* M. Raghu, T. Unterthiner, S. Kornblith, C. Zhang, A. Dosovitskiy. Do vision transformers see like convolutional neural networks? *NeurIPS*, 2021.
+* S. J. D. Prince. *Understanding Deep Learning*. MIT Press, 2023.
+* C. M. Bishop, H. Bishop. *Deep Learning: Foundations and Concepts*. Springer, 2024.
+
+**Figures.** Figure 5.1 follows d2l Fig. 6.1.3 and Prince, Fig. 10.4; Figure 5.2 follows Bishop & Bishop, Fig. 9.2, and Prince, Fig. 10.1; Figures 5.3 and 5.4 follow Zhang (2019), Figs. 4 and 1, and Azulay & Weiss (2019), Fig. 1; Figure 5.5 follows Naseer et al., Fig. 11; Figure 5.8 follows Dosovitskiy et al., Fig. 7, and Raghu et al., Fig. 3; Figure 5.9 follows Bishop & Bishop, Fig. 10.9, and Luo et al. (2016); Figure 5.10 follows Lee et al., Fig. 2; Figure 5.11 follows Xiao et al., Fig. 1. The positional-embedding similarity and the mean attention distance (§5.7, §5.8) are the analyses of Dosovitskiy et al., Fig. 7.

@@ -1,10 +1,9 @@
 %% md
 # 3. The Vision Transformer
 
-Dosovitskiy et al. (2021) asked a simple question: what if we apply a standard Transformer to images
-with as few image-specific changes as possible? Their answer, the **Vision Transformer (ViT)**, cuts
-the image into a grid of patches, treats each patch as a token, and lets a stack of Transformer blocks
-(Notebook 02) do the rest. This notebook builds a small ViT for $32\times32$ images and studies how
+The **Vision Transformer (ViT)** applies a standard Transformer to images with as few
+image-specific changes as possible. It cuts the image into a grid of patches, treats each patch as a
+token, and lets a stack of Transformer blocks (Notebook 02) do the rest. This notebook builds a small ViT for $32\times32$ images and studies how
 its one important image-specific hyperparameter, the patch size, controls cost.
 
 **Outline.** 3.1 Images as sequences of patches · 3.2 Patch embedding = a strided convolution ·
@@ -30,7 +29,7 @@ N = \frac{H}{p} \cdot \frac{W}{p}
 $$
 
 tokens, each a flattened vector of $3p^2$ pixel values. The original ViT uses $p = 16$ on
-$224 \times 224$ images ($N = 196$), hence the title *An Image Is Worth 16x16 Words*. On CIFAR-10
+$224 \times 224$ images ($N = 196$): an image is worth $16 \times 16$ words. On CIFAR-10
 we use $p = 4$ ($N = 64$) by default and also try $p = 2$ and $p = 8$.
 
 %% md
@@ -97,7 +96,7 @@ is then flattened to `[b, N, d]` in row-major order. We verify the claim numeric
 %% md
 ![patch embedding equals strided convolution](figures/03_patch_embed_conv.png)
 
-*Figure 3.2. Two views of the patch embedding: a shared linear map E applied to each flattened 4 x 4 x 3 patch (left), and a 4 x 4 convolution with stride 4 (right). With E[o,:] = vec(K[o,:,:,:]) they produce identical tokens. Design adapted from d2l (§11.8).*
+*Figure 3.2. Two views of the patch embedding: a shared linear map E applied to each flattened 4 x 4 x 3 patch (left), and a 4 x 4 convolution with stride 4 (right). With E[o,:] = vec(K[o,:,:,:]) they produce identical tokens.*
 
 %% code
 torch.manual_seed(0)
@@ -115,7 +114,7 @@ print("max |conv - linear|:", f"{(tokens_conv - tokens_linear).abs().max():.1e}"
 
 %% md
 The two are the same function. The convolution form is faster and is what implementations use.
-Note what this means for inductive bias: *inside* a patch, the embedding is a fully general linear
+For inductive bias this means: *inside* a patch, the embedding is a fully general linear
 map (no locality within the patch); *across* patches, it is weight-shared, like a convolution. The
 only place a ViT is built to treat different locations alike is this first layer.
 
@@ -134,8 +133,8 @@ $$
 $$
 
 The embeddings are plain 1-D parameters, one per token index: the model is not told that patch 9 is
-below patch 1 in the image grid and must learn the 2-D layout from data. Dosovitskiy et al. found
-that hand-designed 2-D or relative variants gave no clear improvement over learned 1-D embeddings.
+below patch 1 in the image grid and must learn the 2-D layout from data. Hand-designed 2-D or
+relative variants give no clear improvement over learned 1-D embeddings.
 
 ![class token and positional embedding](figures/03_cls_pos_embedding.png)
 
@@ -148,23 +147,22 @@ and dropout 0.1, about 1.2M parameters at $p = 4$, comparable to the SmallCNN. I
 later notebooks can switch off the positional embedding, pool by averaging instead of the class
 token, swap the attention module, or replace the patch embedding.
 
-Initialization follows the reference implementation (`timm`): truncated normal with standard
-deviation 0.02 for linear layers and the positional embedding, zeros for biases, and a near-zero
+Initialization: truncated normal with standard deviation 0.02 for linear layers and the positional embedding, zeros for biases, and a near-zero
 class token. Small initial weights keep every residual branch close to zero at the start, so each
 block starts near the identity.
 
 %% md
 ![SmallViT pipeline on a CIFAR-10 image](figures/03_vit_pipeline.png)
 
-*Figure 3.4. The whole SmallViT on a CIFAR-10 image, with the numbers of our model. Design adapted from Dosovitskiy et al. (2021), Fig. 1.*
+*Figure 3.4. The whole SmallViT on a CIFAR-10 image, with the numbers of our model.*
 
-<img src="figures/third_party/vit/vit_figure.png" alt="original ViT figure" width="640">
+<img src="figures/third_party/vit/vit_figure.png" alt="ViT architecture" width="640">
 
-*The original ViT architecture. Source: Dosovitskiy et al. (2021), Figure 1, via github.com/google-research/vision_transformer (Apache License 2.0).*
+*Figure 3.5. The ViT architecture at ImageNet scale: patches, linear projection, position embedding, class token, Transformer encoder and MLP head.*
 
-<img src="figures/third_party/d2l/vit.png" alt="d2l ViT" width="520">
+<img src="figures/third_party/d2l/vit.png" alt="ViT with Pre-LN blocks" width="520">
 
-*The same architecture as drawn in d2l: patch embedding, positional embedding, n Pre-LN blocks, and an MLP head on the class token. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
+*Figure 3.6. The same architecture with the Pre-LN block drawn out: patch embedding, positional embedding, n blocks, and an MLP head on the class token.*
 
 %% code
 #| export
@@ -267,7 +265,7 @@ blocks operate on `[2, 65, 192]`, i.e. 64 patch tokens plus the class token.
 %% md
 ![parameter breakdown](figures/03_param_breakdown.png)
 
-*Figure 3.5. Where the parameters are. Left: the four blocks hold almost everything, for every patch size. Right: only the patch and positional embeddings change with p.*
+*Figure 3.7. Where the parameters are. Left: the four blocks hold almost everything, for every patch size. Right: only the patch and positional embeddings change with p.*
 
 %% code
 def param_table(model: nn.Module) -> Dict[str, int]:
@@ -306,13 +304,13 @@ parts (projections, MLPs) cost $4\times$ more and the attention products about $
 | 4 | 65 | $65 \times 65$ | 50,700 |
 | 2 | 257 | $257 \times 257$ | 792,588 |
 
-We count MACs (weights layers with hooks from Notebook 01, plus the two attention products from
+We count MACs (weight layers with hooks from Notebook 01, plus the two attention products from
 Notebook 02) and measure forward/backward time and peak memory for a batch of 128 on the GPU.
 
 %% md
 ![tokens and attention matrix vs patch size](figures/03_tokens_vs_patch_size.png)
 
-*Figure 3.6. Halving the patch size quadruples the number of tokens and multiplies the size of every attention matrix by about 16 (squares drawn to scale; MACs per image as computed below).*
+*Figure 3.8. Halving the patch size quadruples the number of tokens and multiplies the size of every attention matrix by about 16 (squares drawn to scale; MACs per image as computed below).*
 
 %% code
 #| export
@@ -401,8 +399,9 @@ Going from $p = 8$ to $p = 2$ multiplies the computation by roughly 15–20× at
 parameter count, and the share of the attention products grows with the number of tokens. Memory
 follows: the attention matrices of every block and head must be kept for the backward pass. At
 $p = 2$ the scores, probabilities and dropout outputs for $128 \times 12$ matrices of size
-$257 \times 257$ alone take more than 1 GB, about half of the peak. Measured time does not track MACs exactly: small matrix multiplications do not
-saturate a large GPU, so the $p = 8$ model is cheaper on paper than it is in practice. Notebook 04
+$257 \times 257$ alone take more than 1 GB, about half of the peak. Measured time does not track
+MACs: small matrix multiplications do not saturate a large GPU, so the $p = 8$ model is cheaper on
+paper than in practice. Notebook 04
 trains all three and asks whether the extra computation pays off in accuracy.
 
 ## 3.7 Without positional embeddings, a ViT sees a set of patches
@@ -421,7 +420,7 @@ pooling instead of a class token gives the same conclusion, because the mean is 
 %% md
 ![a ViT without positional embedding sees a set](figures/03_set_of_patches.png)
 
-*Figure 3.7. Without positional embeddings, a ViT sees an image as a set of patch embeddings: an image and any grid-aligned shuffle of its patches give the same logits.*
+*Figure 3.9. Without positional embeddings, a ViT sees an image as a set of patch embeddings: an image and any grid-aligned shuffle of its patches give the same logits.*
 
 %% code
 torch.manual_seed(0)
@@ -451,9 +450,10 @@ information, and how much the answer matters for CIFAR-10, is an experimental qu
 Notebook 05.
 
 ## 3.8 CNN versus ViT at a glance
-![CNN vs ViT schematic](figures/03_cnn_vs_vit.png)
 
-*Figure 3.8. SmallCNN (top) builds a spatial hierarchy from local 3 x 3 operations; SmallViT (bottom) keeps a flat 8 x 8 token grid and lets every token attend to all others in every block.*
+![CNN vs ViT](figures/03_cnn_vs_vit.png)
+
+*Figure 3.10. SmallCNN (top) builds a spatial hierarchy from local 3 x 3 operations; SmallViT (bottom) keeps a flat 8 x 8 token grid and lets every token attend to all others in every block.*
 
 
 | | SmallCNN | SmallViT ($p=4$) |
@@ -487,3 +487,8 @@ spatial hierarchy, the ViT leaves both to be learned. Notebooks 04–08 test wha
 * S. J. D. Prince. *Understanding Deep Learning*, §12.10 (Transformers for images). MIT Press, 2023.
 * R. Wightman. PyTorch Image Models (timm), 2019. https://github.com/huggingface/pytorch-image-models
 * H. Touvron et al. Training data-efficient image transformers & distillation through attention (DeiT). *ICML*, 2021.
+
+**Figures.** Figure 3.5 is Figure 1 of Dosovitskiy et al. (2021), from
+github.com/google-research/vision_transformer, Apache License 2.0. Figure 3.6 is from Zhang et al.,
+*Dive into Deep Learning* (d2l.ai), CC BY-SA 4.0. Figure 3.2 follows the design of d2l §11.8;
+Figure 3.4 follows Dosovitskiy et al. (2021), Fig. 1. Initialization of the SmallViT follows timm.

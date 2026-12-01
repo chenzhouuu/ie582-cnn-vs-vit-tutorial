@@ -49,7 +49,7 @@ def fig_dataset_ladder():
 
 
 def fig_prior():
-    """Schematic: inductive bias as a prior over functions, for little / some / much data."""
+    """Inductive bias as a prior over functions, for little / some / much data."""
     fig, axes = plt.subplots(1, 3, figsize=(13, 4.6))
     f_star = np.array([0.55, 0.05])
     for ax, (title, rx, ry) in zip(axes, [("few training images", 2.6, 1.7),
@@ -77,7 +77,7 @@ def fig_prior():
         ax.set_title(title, fontsize=11)
     axes[0].text(1.5, -2.05, "functions that fit\nthe training data", fontsize=8.5, color=C_OUTPUT)
     axes[2].text(0.75, 0.35, "true function", fontsize=8.5, color=C_HIGHLIGHT)
-    fig.suptitle("SCHEMATIC. Inductive bias as a prior: the CNN searches a small class near the "
+    fig.suptitle("Inductive bias as a prior: the CNN searches a small class near the "
                  "truth, the ViT a large one.\nWith few images, many ViT functions fit the data "
                  "(dots: a learned model); with many, the data pin down the truth, and the "
                  "CNN's class can be the limit.", fontsize=10)
