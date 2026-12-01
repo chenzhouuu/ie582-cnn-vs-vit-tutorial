@@ -64,7 +64,7 @@ that depends only on a seed and the image's position in the split, so:
 indices)` applied to every batch.
 
 %% code
-#@save
+#| export
 def translate_right(images: torch.Tensor, pixels: int, fill: float = 0.0) -> torch.Tensor:
     """Shift [..., H, W] images right by `pixels`; vacated columns get `fill` (0.0 = black).
     No resizing; the columns pushed past the right edge are dropped."""
@@ -182,7 +182,7 @@ block. Small errors against the shifted reference mean equivariant features.
 *Figure 5.3. Why a 1-pixel shift is not a clean shift after pooling: the same signal shifted by one position falls into different pooling windows, and the pooled output changes its values, not only its position. Redrawn after Zhang (2019), "Making Convolutional Networks Shift-Invariant Again", Fig. 4.*
 
 %% code
-#@save
+#| export
 def vit_token_grid(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Patch tokens after the final LayerNorm of a SmallViT, as a grid [b, dim, g, g]."""
     tokens = model.forward_tokens(model.embed_patches(x), return_all=True)[:, model.num_prefix:]
@@ -433,7 +433,7 @@ Changing one variable per run keeps the comparisons interpretable. Expect `vit_p
 longer to train than the baseline (Notebook 03, §3.6).
 
 %% code
-#@save
+#| export
 ABLATIONS = {
     "vit_p4_nopos": TrainConfig(model="vit", model_kwargs={"patch_size": 4, "use_pos_embed": False}),
     "vit_p2": TrainConfig(model="vit", model_kwargs={"patch_size": 2}),
@@ -445,7 +445,7 @@ ABLATIONS = {
 abl = {name: train_or_load(name, cfg, quick=QUICK, retrain=RETRAIN) for name, cfg in ABLATIONS.items()}
 
 %% code
-#@save
+#| export
 def run_table(runs: Dict[str, nn.Module], suffix: str = "") -> pd.DataFrame:
     """Final validation accuracy, cost and size of trained runs (from their saved logs)."""
     rows = []
@@ -657,7 +657,7 @@ uniform attention integrates information from the whole image.
 *Figure 5.8. Left and middle: the attention of one query patch (blue square) in the most local and the most global head of the trained ViT, with the attention-weighted distance $\bar d$ drawn as a circle. Right: $\bar d$ averaged over queries and 32 images for all 12 heads, against the value for uniform attention. Design adapted from Dosovitskiy et al. (2021), Fig. 7 (right), and Raghu et al. (2021), Fig. 3.*
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def mean_attention_distance(model: nn.Module, images: torch.Tensor, batch: int = 250) -> torch.Tensor:
     """[depth, heads] attention-weighted pixel distance between query and key patches
@@ -890,7 +890,7 @@ work for them unchanged.
 *Figure 5.11. The baseline's patchify stem (one $4\times4$, stride-4 convolution) and the convolutional stem used here (two $3\times3$, stride-2 convolutions and a $1\times1$ projection). Both give an $8\times8$ grid of 192-dimensional tokens, but a conv-stem token sees an overlapping $7\times7$ window instead of its own $4\times4$ patch. Design adapted from Xiao et al. (2021), Fig. 1.*
 
 %% code
-#@save
+#| export
 class ShiftedPatchTokenizer(nn.Module):
     """Shifted Patch Tokenization (Lee et al., 2021): original + 4 diagonal half-patch shifts,
     concatenated on channels, patchified, LayerNorm, linear projection. Output [b, dim, g, g]."""

@@ -39,7 +39,7 @@ we use $p = 4$ ($N = 64$) by default and also try $p = 2$ and $p = 8$.
 *Figure 3.1. Patchify: the 8 x 8 grid of 4 x 4 patches is read in row-major order and becomes a sequence of 64 tokens.*
 
 %% code
-#@save
+#| export
 def img_to_patches(x: torch.Tensor, p: int) -> torch.Tensor:
     """[b, c, H, W] -> [b, N, c*p*p], patches in row-major order, each flattened as (c, i, j)."""
     b, c, h, w = x.shape
@@ -167,7 +167,7 @@ block starts near the identity.
 *The same architecture as drawn in d2l: patch embedding, positional embedding, n Pre-LN blocks, and an MLP head on the class token. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
-#@save
+#| export
 @register_model("vit")
 class SmallViT(nn.Module):
     """Pre-norm Vision Transformer for small images (about 1.2M parameters at p=4).
@@ -315,7 +315,7 @@ Notebook 02) and measure forward/backward time and peak memory for a batch of 12
 *Figure 3.6. Halving the patch size quadruples the number of tokens and multiplies the size of every attention matrix by about 16 (squares drawn to scale; MACs per image as computed below).*
 
 %% code
-#@save
+#| export
 def vit_macs(model: SmallViT) -> Dict[str, int]:
     """Per-image MACs of a SmallViT: weight layers plus attention products."""
     layer = sum(count_macs(model, torch.rand(1, 3, 32, 32)).values())

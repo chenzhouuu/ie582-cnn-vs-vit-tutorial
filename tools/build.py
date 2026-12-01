@@ -6,7 +6,7 @@ line ``%% code`` starts a code cell; everything until the next marker is the cel
 Outputs:
     notebooks/NN_name.ipynb   one notebook per chapter (a setup cell is inserted after the
                               first Markdown cell)
-    ie582_tutorial.py         every code cell whose first line is ``#@save``, in chapter
+    ie582_tutorial.py         every code cell whose first line is ``#| export``, in chapter
                               order (the d2l convention), so later chapters can reuse it
 
 Usage:
@@ -32,6 +32,8 @@ MODULE = ROOT / "ie582_tutorial.py"
 REPO = "ie582-fall2026/ie582-cnn-vs-vit-tutorial"
 BRANCH = "main"
 MARKER = re.compile(r"^%% (md|code)\s*$")
+# Not "#@save" (d2l): Colab parses comments starting with "#@" as form annotations.
+EXPORT_MARKER = "#| export"
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,7 @@ print("repository root:", ROOT, "| Colab:", IN_COLAB, "| QUICK:", QUICK, "| RETR
 
 MODULE_HEADER = '''"""Shared code for the IE 582 CNN-vs-ViT tutorial.
 
-GENERATED FILE: do not edit. It collects every notebook code cell marked ``#@save``
+GENERATED FILE: do not edit. It collects every notebook code cell marked ``#| export``
 (the d2l convention); edit ``sources/*.nbsrc`` and run ``python tools/build.py``.
 """
 # ruff: noqa
@@ -109,7 +111,7 @@ def build_notebook(src: Path) -> tuple[nbformat.NotebookNode, list[str]]:
                 nb_cells.append(new_code_cell(SETUP_CELL.format(repo=REPO)))
         else:
             nb_cells.append(new_code_cell(text))
-            if text.startswith("#@save"):
+            if text.startswith(EXPORT_MARKER):
                 saved.append(f"# ---- from {nb_name} ----\n" + text.split("\n", 1)[1].strip("\n"))
     nb = new_notebook(cells=nb_cells, metadata={
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},

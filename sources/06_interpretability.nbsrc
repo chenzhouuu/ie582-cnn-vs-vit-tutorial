@@ -61,7 +61,7 @@ the next two images. All maps below are for the class each model *predicts* (not
 true class), because a map explains a prediction.
 
 %% code
-#@save
+#| export
 def fixed_examples(n: int = 12, split: str = "val") -> Tuple[torch.Tensor, torch.Tensor]:
     """The first image of every class in the split, then the following images, up to n."""
     ds = make_eval_loader(split).dataset
@@ -152,7 +152,7 @@ black box with gradients, so they apply to the CNN and the ViT alike.
 *Figure 6.2. Integrated Gradients for the CNN, step by step: the input is scaled from black (alpha = 0) to the image (alpha = 1), and the gradient at each point, multiplied by the step, is added to the attribution. At the end the sum equals f(x) - f(black) (completeness). Design adapted from Sturmfels, Lundberg & Lee, "Visualizing the Impact of Feature Attribution Baselines", Distill 2020.*
 
 %% code
-#@save
+#| export
 def input_gradients(model: nn.Module, x: torch.Tensor, target: int) -> torch.Tensor:
     """Gradients of logit[target] w.r.t. a batch of inputs x [b,3,H,W] (eval mode)."""
     model.eval()
@@ -284,7 +284,7 @@ misses evidence that is spread out redundantly (occluding one of two cues change
 *Figure 6.3. Occlusion for the CNN on its least confident correctly classified example: the grey square at three of its 49 positions, the resulting probability, and the map of mean drops. Design adapted from Zeiler & Fergus (2014), Fig. 7.*
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def occlusion_map(model: nn.Module, image: torch.Tensor, target: int, size: int = 8,
                   stride: int = 4, fill: Optional[Sequence[float]] = None) -> np.ndarray:
@@ -351,7 +351,7 @@ $16\times16$ for block 2. Earlier layers give sharper but less class-specific ma
 *Figure 6.4. Grad-CAM with the real tensors of SmallCNN. Forward: feature maps of block 3 (256 x 8 x 8). Backward: gradients of the class logit, averaged per map into weights alpha_k; the weighted sum of the maps, after ReLU and upsampling, is the Grad-CAM map. Design adapted from Selvaraju et al. (2017), Fig. 2.*
 
 %% code
-#@save
+#| export
 def grad_cam(model: nn.Module, image: torch.Tensor, target: Optional[int] = None,
              layer: Optional[nn.Module] = None) -> Tuple[np.ndarray, int]:
     """Grad-CAM map [H,W] in [0,1] and the explained class, for one image [1,3,H,W].
@@ -440,7 +440,7 @@ says how strongly the class token mixes in each patch. We first look at these ra
 for every head in every block.
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def cls_attention(model: nn.Module, image: torch.Tensor) -> torch.Tensor:
     """Attention of the class token to every patch, per block and head: [blocks, heads, g, g]."""
@@ -501,7 +501,7 @@ weight), the MLPs, the LayerNorms, the relative size of the residual and attenti
 *Figure 6.5. Attention rollout with the real attention of SmallViT for one image: the head-averaged 65 x 65 attention of each block, the product of the four identity-corrected matrices, and its class-token row reshaped to the 8 x 8 patch grid. Design adapted from Abnar & Zuidema (2020) and J. Gildenblat's vit-explain.*
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def attention_rollout(model: nn.Module, image: torch.Tensor,
                       discard_ratio: float = 0.0) -> Tuple[np.ndarray, int]:
@@ -567,7 +567,7 @@ $\mathbf{b}$:
   asking whether both maps point at the same region.
 
 %% code
-#@save
+#| export
 def _as_tensor(m) -> torch.Tensor:
     return torch.as_tensor(np.asarray(m), dtype=torch.float64).flatten()
 
@@ -670,7 +670,7 @@ randomized last block can therefore keep much of its accuracy (below: 0.690 inst
 much the maps of the two models change.
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def randomize_module(model: nn.Module, module_name: str, seed: int = 0) -> nn.Module:
     """A deep copy of `model` with submodule `module_name` re-initialized (in place in the copy).
@@ -900,7 +900,7 @@ stored in half precision and the Gram matrices computed in double precision.
 *Figure 6.7. CKA in pictures: centred Gram matrices of 24 test images (6 per class) for CNN block 3 and ViT block 3, and their element-wise product, whose sum is the HSIC. Shuffling the image order of one layer lowers the CKA. Design adapted from Kornblith et al. (2019) and Raghu et al. (2021).*
 
 %% code
-#@save
+#| export
 def center_gram(K: torch.Tensor) -> torch.Tensor:
     """H K H with H = I - 11^T / n."""
     return K - K.mean(dim=0, keepdim=True) - K.mean(dim=1, keepdim=True) + K.mean()

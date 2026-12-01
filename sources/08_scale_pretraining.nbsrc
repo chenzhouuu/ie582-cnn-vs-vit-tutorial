@@ -178,7 +178,7 @@ size 128, 30 epochs are $30 \cdot \lceil n/128 \rceil$ steps, from 600 steps at 
 ViT paper's Figure 3 does. §8.5 separates the two at one data size.
 
 %% code
-#@save
+#| export
 SCALING_SIZES = (2_500, 5_000, 11_250, 22_500)
 SCALING = {
     f"{prefix}_n{n}": replace(cfg, subset=n)
@@ -283,7 +283,7 @@ $30 \cdot 45{,}000 / 5{,}000 = 270$ epochs, with the warm-up also scaled to the 
 *Figure 8.3. The three training budgets compared in this section (left: optimizer steps, with the share of distinct images relative to 45k) and the validation accuracies they reach (right; numbers from the runs below). Our own design.*
 
 %% code
-#@save
+#| export
 EQUAL_STEPS = {
     f"{prefix}_n5000_steps": replace(cfg, subset=5_000, epochs=270, warmup_epochs=18.0)
     for prefix, cfg in [("cnn", BASELINES["cnn"]), ("vit_p4", BASELINES["vit_p4"])]
@@ -358,7 +358,7 @@ is replaced by a freshly initialized 10-class linear layer.
 *Figure 8.5. What the pre-trained models see: the 32 x 32 CIFAR image is upsampled to 224 x 224 inside the wrapper; ViT-B/16 cuts it into 196 patches of 16 x 16 pixels (about 2.3 x 2.3 original pixels each), and ResNet-18's last feature map is 7 x 7. Our own design.*
 
 %% code
-#@save
+#| export
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -446,7 +446,7 @@ All layers are updated ("full fine-tuning"). Crop-and-flip augmentation is appli
 before the upsampling.
 
 %% code
-#@save
+#| export
 FINETUNE = {
     "resnet18_ft": TrainConfig(model="resnet18_pretrained", epochs=3, batch_size=128, lr=1e-4,
                                weight_decay=0.0, warmup_epochs=0.3, amp=True),
@@ -503,7 +503,7 @@ regression (a single `nn.Linear` trained with cross-entropy and a little weight 
 *Figure 8.6. Linear probe (frozen backbone, only a new linear head is trained) versus full fine-tuning (every weight is updated), with the validation accuracies measured in this notebook. Design adapted from Kumar et al. (2022), "Fine-Tuning can Distort Pretrained Features", Fig. 1.*
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def extract_features(model: nn.Module, loader: DataLoader, amp: bool = True
                      ) -> Tuple[torch.Tensor, torch.Tensor]:

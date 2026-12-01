@@ -24,8 +24,8 @@ Every notebook opens directly in Google Colab (choose *Runtime → Change runtim
 
 * **Saved outputs.** All notebooks were executed end to end on one NVIDIA RTX A6000; the figures and
   numbers you see when you open them are from that run.
-* **Shared code.** Code cells that begin with `#@save` are collected into `ie582_tutorial.py` (the
-  convention of *Dive into Deep Learning*). Later notebooks `from ie582_tutorial import *` instead of
+* **Shared code.** Code cells that begin with `#| export` are collected into `ie582_tutorial.py` (the
+  idea of d2l's `#@save`; Colab reserves `#@` comments for its forms, so we use the nbdev spelling). Later notebooks `from ie582_tutorial import *` instead of
   repeating earlier code. No model is imported from a library, except the pre-trained networks in
   Notebook 08.
 * **Trained models.** Notebook 04 (and 05, 08) train models. Each trained model is also published as
@@ -60,7 +60,7 @@ CIFAR-10 (about 170 MB) is downloaded to `data/` on first use.
 ```
 notebooks/        the nine tutorial notebooks (generated, with outputs)
 sources/          the notebook sources (*.nbsrc: "%% md" / "%% code" cells)
-ie582_tutorial.py shared code collected from #@save cells (generated)
+ie582_tutorial.py shared code collected from `#| export` cells (generated)
 results/<run>/    config.json, history.csv, summary.json for every training run
 tools/build.py    sources -> notebooks + ie582_tutorial.py
 tools/run.sh      execute notebooks in place

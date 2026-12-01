@@ -40,7 +40,7 @@ points) plus whatever optimism the validation-based decisions introduced.
 *Figure 7.1. The three splits of CIFAR-10 drawn to scale, and what each one is allowed to influence. Our own design.*
 
 %% code
-#@save
+#| export
 @torch.no_grad()
 def predict_tensor(model: nn.Module, images: torch.Tensor, batch_size: int = 500) -> torch.Tensor:
     """Logits (on the CPU) of a model in eval mode for a tensor of raw images [n, 3, H, W]."""
@@ -114,7 +114,7 @@ answers the question accuracy hides: *which* classes are confused with which.
 *Figure 7.2. Reading a row-normalized confusion matrix, on the ViT's real test predictions for four animal classes (the last column collects the six other classes, so every row sums to 100%). Our own design.*
 
 %% code
-#@save
+#| export
 def confusion_matrix(pred: torch.Tensor, labels: torch.Tensor, k: int = 10) -> torch.Tensor:
     """Counts [k, k]: rows = true class, columns = predicted class."""
     return torch.bincount(labels * k + pred, minlength=k * k).reshape(k, k)
@@ -223,7 +223,7 @@ failure of a different kind. We rank each model's test errors by the probability
 (wrong) predicted class, $\max_k \hat{y}_k$, and look at the 30 most confident ones.
 
 %% code
-#@save
+#| export
 def top_confident_errors(logits: torch.Tensor, labels: torch.Tensor, k: int = 30) -> torch.Tensor:
     """Indices of the k wrong predictions with the highest max-softmax probability."""
     probs = logits.softmax(-1)
@@ -307,7 +307,7 @@ accurate (Guo et al., 2017).
 *Figure 7.3. Anatomy of a reliability diagram, with the CNN's real test predictions: per-bin accuracy (blue), the gap to the bin's mean confidence (orange), the diagonal of perfect calibration, and the number of images per bin (bottom), which weights the ECE. Design adapted from Guo et al. (2017), Fig. 1.*
 
 %% code
-#@save
+#| export
 def expected_calibration_error(probs: torch.Tensor, labels: torch.Tensor, n_bins: int = 15
                                ) -> Tuple[float, Dict[str, np.ndarray]]:
     """ECE with equal-width confidence bins; also returns per-bin accuracy, confidence, counts."""
@@ -375,7 +375,7 @@ $\log T$ so that $T$ stays positive.
 *Figure 7.4. Temperature scaling of the CNN, T from 0.5 to 3: the reliability diagram (left; accuracy never changes) and the test NLL and ECE (right). Both are lowest near the temperature fitted on the validation split. Design adapted from Guo et al. (2017), Fig. 4.*
 
 %% code
-#@save
+#| export
 def fit_temperature(logits: torch.Tensor, labels: torch.Tensor, max_iter: int = 100) -> float:
     """Temperature T minimizing the NLL of softmax(logits / T); fit on held-out data."""
     log_t = torch.zeros(1, requires_grad=True)
@@ -481,7 +481,7 @@ augmentation only crops and flips).
 *Figure 7.5. The six corruptions implemented below, at severities 1 to 5, on one test image. Design adapted from Hendrycks & Dietterich (2019), Figs. 1 and 7.*
 
 %% code
-#@save
+#| export
 def corrupt_gaussian_noise(x: torch.Tensor, severity: int, seed: int = 0) -> torch.Tensor:
     sigma = [0.04, 0.06, 0.08, 0.09, 0.10][severity - 1]
     g = torch.Generator(device=x.device).manual_seed(seed)
@@ -658,7 +658,7 @@ $32\times32$ spectrum is $16\sqrt{2} \approx 22.6$.)
 *Figure 7.6. Low-pass and high-pass filtering: the centred spectrum of a test image, the radial masks for r = 4, and the filtered images. Design adapted from Wang et al. (2020), Fig. 2.*
 
 %% code
-#@save
+#| export
 def fourier_filter(images: torch.Tensor, radius: float, kind: str = "low") -> torch.Tensor:
     """Keep spatial frequencies within ('low') or outside ('high') a radius around the zero
     frequency (per channel, centred spectrum). Output is real and not clipped."""
@@ -739,7 +739,7 @@ $[0,1]$ pixels, per channel), and 1,000 test images (200 in quick mode).
 *Figure 7.7. Fourier basis images placed at their frequency (u, v) in the centred spectrum: each cell of a Fourier sensitivity map adds one of these patterns to the test images. Design adapted from Yin et al. (2019), Fig. 3.*
 
 %% code
-#@save
+#| export
 def fourier_basis(h: int, w: int, u: int, v: int) -> torch.Tensor:
     """Unit-L2-norm real 2-D sinusoid for centred frequency (u, v) on an h x w grid."""
     spec = torch.zeros(h, w, dtype=torch.complex64)

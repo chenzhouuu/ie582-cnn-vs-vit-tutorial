@@ -1,6 +1,6 @@
 """Shared code for the IE 582 CNN-vs-ViT tutorial.
 
-GENERATED FILE: do not edit. It collects every notebook code cell marked ``#@save``
+GENERATED FILE: do not edit. It collects every notebook code cell marked ``#| export``
 (the d2l convention); edit ``sources/*.nbsrc`` and run ``python tools/build.py``.
 """
 # ruff: noqa

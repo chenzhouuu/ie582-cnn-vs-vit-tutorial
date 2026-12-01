@@ -20,8 +20,9 @@ controlled experiments, and how far we can trust the pictures we draw to "explai
 | 07 | Error analysis, calibration, robustness and the frequency view |
 | 08 | Data scale and pre-training |
 
-**How the notebooks fit together.** Code cells that start with `#@save` are collected into the file
-`ie582_tutorial.py` (the convention used by *Dive into Deep Learning*, d2l.ai). Every notebook first
+**How the notebooks fit together.** Code cells that start with `#| export` are collected into the file
+`ie582_tutorial.py` (the idea of `#@save` in *Dive into Deep Learning*, d2l.ai; we use the `nbdev`
+spelling because Colab reserves comments beginning with `#@` for its forms). Every notebook first
 defines things in the open, with explanation, and later notebooks simply `import` them. Nothing in
 the tutorial imports a ready-made model, except the pre-trained networks in Notebook 08.
 
@@ -38,7 +39,7 @@ makes a run repeatable on the same hardware and software. Bit-for-bit reproducib
 not guaranteed (some CUDA kernels are non-deterministic), so we also record the environment.
 
 %% code
-#@save
+#| export
 import copy
 import dataclasses
 import hashlib
@@ -67,7 +68,7 @@ from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
 %% code
-#@save
+#| export
 def set_seed(seed: int = 42, deterministic: bool = False) -> None:
     """Seed Python, NumPy and PyTorch (CPU and all GPUs)."""
     random.seed(seed)
@@ -128,7 +129,7 @@ then really means pixel value 0.
 *Figure 0.1. A colour image is a tensor of shape [3, 32, 32]: one 32 x 32 grid of values per colour channel. A mini-batch stacks 128 of them into [128, 3, 32, 32].*
 
 %% code
-#@save
+#| export
 DATA_ROOT = Path("data")
 CIFAR10_CLASSES = ("airplane", "automobile", "bird", "cat", "deer",
                    "dog", "frog", "horse", "ship", "truck")
@@ -150,7 +151,7 @@ print("one image:", tuple(x.shape), x.dtype, f"range [{x.min():.2f}, {x.max():.2
       "| label:", y, CIFAR10_CLASSES[y])
 
 %% code
-#@save
+#| export
 def show_images(images: Sequence[torch.Tensor], titles: Optional[Sequence[str]] = None,
                 ncols: int = 8, scale: float = 1.5, cmap: Optional[str] = None) -> plt.Figure:
     """Plot [3,H,W] (or [H,W]) tensors in a grid with optional titles."""
@@ -217,7 +218,7 @@ We print a short hash of the validation indices; equal hashes mean equal splits.
 *Figure 0.2. The splits used throughout the tutorial, drawn to scale. The validation images come out of the official training set; the test set stays locked until the end.*
 
 %% code
-#@save
+#| export
 N_TRAIN, N_VAL = 45_000, 5_000
 
 
@@ -260,7 +261,7 @@ the model rarely sees exactly the same input twice. Validation and test images a
 *Figure 0.3. Crop-and-flip augmentation on one training image: pad to 40 x 40 with black pixels, cut a random 32 x 32 window, flip it left-right half of the time. Design adapted from Dive into Deep Learning, §14.1, and Prince, Understanding Deep Learning, Fig. 9.13.*
 
 %% code
-#@save
+#| export
 AUGMENTATIONS = ("crop-flip", "flip", "none")
 
 
@@ -287,7 +288,7 @@ for i in idx:
 show_images(rows, (["original"] + [f"aug {k}" for k in range(1, 8)]) * 4, ncols=8);
 
 %% code
-#@save
+#| export
 def interact(fn: Callable, **controls):
     """``ipywidgets.interact`` for the "# Interactive" cells of this tutorial.
 
@@ -370,7 +371,7 @@ same position; later notebooks use that position as a per-image random seed.
 *Figure 0.4. Where each loader's images come from, what is done to them, and what they are used for.*
 
 %% code
-#@save
+#| export
 def _seed_worker(worker_id: int) -> None:
     seed = torch.initial_seed() % 2 ** 32
     np.random.seed(seed)
@@ -445,7 +446,7 @@ to the GPU with the model and are saved in checkpoints, but the optimizer never 
 *Figure 0.5. The data pipeline keeps raw pixels in [0, 1] (so a black pixel is exactly 0); the model's first layer standardizes each channel. Right: pixel histograms of 16 images before and after standardization.*
 
 %% code
-#@save
+#| export
 class Normalize(nn.Module):
     """Per-channel (x - mean) / std with fixed statistics; the first layer of every model."""
 

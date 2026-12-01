@@ -165,7 +165,7 @@ interact(scaling_demo, d=widgets.IntSlider(value=64, min=4, max=512, step=4),
                  scaled=widgets.Checkbox(value=True, description="divide by sqrt(d)"));
 
 %% code
-#@save
+#| export
 def scaled_dot_product_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                                  mask: Optional[torch.Tensor] = None
                                  ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -257,7 +257,7 @@ which we use for visualization in Notebooks 05 and 06.
 *Multi-head attention: several attention heads in parallel, concatenated and followed by a linear layer. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
-#@save
+#| export
 class MultiHeadSelfAttention(nn.Module):
     """Multi-head self-attention with a fused QKV projection; optionally stores the
     attention probabilities of the last forward pass in ``last_attn`` ([b, heads, n, n])."""
@@ -339,7 +339,7 @@ so the patch size directly controls this quadratic term.
 *Figure 2.6. The same comparison on the 8 x 8 grid of SmallViT patch tokens: which tokens can exchange information in one layer. A 3 x 3 convolution reaches 9 neighbours, an RNN the previous token, self-attention all 64.*
 
 %% code
-#@save
+#| export
 def attention_macs(n: int, dim: int) -> Dict[str, int]:
     """MACs of one multi-head self-attention layer on n tokens of width dim."""
     return {"qkv": 3 * n * dim * dim, "scores": n * n * dim,
@@ -383,7 +383,7 @@ the attention scores (used, e.g., in the Swin Transformer).
 *Figure 2.7. Each dimension of the sinusoidal encoding is a sinusoid of its own frequency; the encoding of position i is read off where the vertical line at i crosses the curves. Design adapted from Bishop & Bishop (2024), Fig. 12.10.*
 
 %% code
-#@save
+#| export
 def sinusoidal_positional_encoding(n: int, dim: int, base: float = 10000.0) -> torch.Tensor:
     """[n, dim] fixed sinusoidal encoding (Vaswani et al., 2017); dim must be even."""
     pos = torch.arange(n, dtype=torch.float32)[:, None]
@@ -472,7 +472,7 @@ block's parameters at initialization in a 12-block stack.
 *The original encoder-decoder Transformer (Post-LN, 'add & norm'); a ViT uses only the encoder stack, with Pre-LN. Source: Zhang, Lipton, Li & Smola, *Dive into Deep Learning*, d2l.ai (CC BY-SA 4.0).*
 
 %% code
-#@save
+#| export
 class TransformerBlock(nn.Module):
     """Pre-norm Transformer encoder block: x + MSA(LN(x)), then x + MLP(LN(x))."""
 
