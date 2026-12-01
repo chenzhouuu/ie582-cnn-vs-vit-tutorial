@@ -164,6 +164,91 @@ def scaling_demo(d=64, scaled=True):
 interact(scaling_demo, d=widgets.IntSlider(value=64, min=4, max=512, step=4),
                  scaled=widgets.Checkbox(value=True, description="divide by sqrt(d)"));
 
+%% md
+**Why a saturated softmax stops learning.** Saturation is not only a change in the weights; it cuts
+off the gradient. For $\mathbf{p} = \operatorname{softmax}(\mathbf{s})$ the derivative of each weight
+with respect to each score is
+
+$$
+\frac{\partial p_i}{\partial s_j} = p_i(\delta_{ij} - p_j), \qquad
+\mathbf{J} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top .
+$$
+
+Every entry contains a product of two weights. When one key takes almost all the weight
+($\mathbf{p} \approx \mathbf{e}_m$), each diagonal entry $p_i(1 - p_i)$ is near zero (either $p_i \approx 0$
+or $p_i \approx 1$) and each off-diagonal entry $-p_i p_j$ is near zero too. So $\mathbf{J} \approx \mathbf{0}$,
+the gradient $\mathbf{J}^\top \partial\ell/\partial\mathbf{p}$ that reaches the scores vanishes, and with it
+the gradient that reaches $\mathbf{W}_Q$ and $\mathbf{W}_K$. The attention pattern freezes on whichever key
+won at initialization, and training cannot move it to the key that would have been useful.
+
+With two keys the softmax is a sigmoid of the score gap $\Delta = s_1 - s_2$:
+$p_1 = \sigma(\Delta)$ and $\partial p_1 / \partial \Delta = \sigma(\Delta)(1 - \sigma(\Delta)) \le 1/4$, which falls off
+like $e^{-|\Delta|}$. Unscaled scores have gaps that grow like $\sqrt{d}$, so the gradient shrinks
+*exponentially* in $\sqrt{d}$. Dividing by $\sqrt{d}$ keeps the gaps of order 1, where the softmax is
+still sensitive to its input. The next cell measures this: the typical gap between the two largest
+scores, the norm of $\mathbf{J}$, and the gradient of a loss through attention with respect to the query.
+
+%% code
+torch.manual_seed(0)
+n_keys, n_queries = 8, 2000
+dims = [16, 32, 64, 128, 256, 512, 1024]
+stats = {"unscaled": {"gap": [], "J": [], "grad_q": []}, "scaled": {"gap": [], "J": [], "grad_q": []}}
+for d in dims:
+    q = torch.randn(n_queries, d)
+    K, V = torch.randn(n_queries, n_keys, d), torch.randn(n_queries, n_keys, 4)
+    target = torch.randn(n_queries, 4)
+    for name, scale in [("unscaled", 1.0), ("scaled", 1 / math.sqrt(d))]:
+        qq = q.clone().requires_grad_(True)
+        s = (K @ qq[:, :, None]).squeeze(-1) * scale             # [queries, keys]
+        p = s.softmax(-1)
+        J = torch.diag_embed(p) - p[:, :, None] * p[:, None, :]   # softmax Jacobian per query
+        ((p[:, :, None] * V).sum(1) - target).pow(2).sum().backward()   # loss through attention
+        top2 = s.detach().topk(2, dim=-1).values
+        stats[name]["gap"].append((top2[:, 0] - top2[:, 1]).median().item())
+        stats[name]["J"].append(J.detach().flatten(1).norm(dim=1).median().item())
+        stats[name]["grad_q"].append(qq.grad.norm(dim=1).median().item())
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.8))
+delta = torch.linspace(-16, 16, 400)
+sig = torch.sigmoid(delta)
+axes[0].plot(delta, sig, label=r"$p_1 = \sigma(\Delta)$")
+axes[0].plot(delta, sig * (1 - sig), label=r"$\partial p_1/\partial\Delta$")
+for (d, g), y in zip([(d, g) for d, g in zip(dims, stats["unscaled"]["gap"]) if d in (64, 256, 1024)],
+                    [0.92, 0.80, 0.92]):
+    axes[0].axvline(g, color="C3", ls=":", lw=1)
+    axes[0].text(g + 0.3, y, f"unscaled\nd={d}", color="C3", fontsize=7.5, ha="left")
+axes[0].axvline(stats["scaled"]["gap"][2], color="C2", lw=1.5)
+axes[0].text(stats["scaled"]["gap"][2], 0.55, "scaled", color="C2", fontsize=8, ha="left")
+axes[0].set(xlabel=r"score gap $\Delta$", title="two keys: the slope vanishes for large gaps")
+axes[0].legend(fontsize=8, loc="center left")
+for name, color in [("unscaled", "C3"), ("scaled", "C2")]:
+    axes[1].plot(dims, stats[name]["J"], "o-", color=color, label=name)
+    axes[2].plot(dims, stats[name]["grad_q"], "o-", color=color, label=name)
+axes[1].set(xscale="log", yscale="log", xlabel="d", title=r"norm of the softmax Jacobian $\mathbf{J}$")
+axes[2].set(xscale="log", yscale="log", xlabel="d", title="gradient reaching the query")
+for ax in axes[1:]:
+    ax.set_xticks(dims, [str(d) for d in dims])
+    ax.minorticks_off()
+    ax.legend(fontsize=8)
+fig.tight_layout()
+plt.show()
+print("   d | gap (unscaled / scaled) | |J| (unscaled / scaled) | |grad q| (unscaled / scaled)")
+for i, d in enumerate(dims):
+    u, c = stats["unscaled"], stats["scaled"]
+    print(f"{d:4d} | {u['gap'][i]:6.1f} / {c['gap'][i]:4.2f}         | {u['J'][i]:.1e} / {c['J'][i]:.2f}"
+          f"         | {u['grad_q'][i]:.1e} / {c['grad_q'][i]:.2f}")
+
+%% md
+With scaling, the score gap, the Jacobian and the gradient stay the same at every width. Without it,
+the gap grows like $\sqrt{d}$ and the Jacobian collapses: at $d = 1024$ its norm is about $10^{-6}$, and the
+gradient that reaches the query is about 10,000 times smaller than with scaling. At $d = 64$, the
+head width of our SmallViT, the Jacobian is already about six times smaller, but the score's
+derivative with respect to the query is $\sqrt{d} = 8$ times larger, so the query gradient has not yet
+shrunk; from $d = 128$ on the exponential decay wins (0.59 against 1.25 at $d = 128$, $1.3 \times 10^{-4}$
+against 1.28 at $d = 1024$). Trained queries and keys are not unit-variance
+random vectors, and their scores can grow during training, which pushes even narrow heads towards
+saturation. The $1/\sqrt{d}$ factor removes the dependence on the width once and for all.
+
 %% code
 #| export
 def scaled_dot_product_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
