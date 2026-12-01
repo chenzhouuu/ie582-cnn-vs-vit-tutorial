@@ -53,16 +53,92 @@ rather than learned from data. Much of this tutorial is about what that bias buy
 compared with a Vision Transformer, which assumes much less.
 
 %% md
-![From a dense layer to a convolution](figures/01_mlp_vs_conv.png)
+Both assumptions are statements about images, so we can check them on CIFAR-10 itself.
 
-*Figure 1.1. Left: weight matrices of a layer mapping 8 inputs to 8 outputs (one colour = one free weight, white = zero). Weight sharing makes every diagonal constant; locality keeps only the diagonals near the middle, which is exactly a convolution with a kernel of size 3. Right: weight counts on a real image.*
+**Weight sharing.** Take one image and the same image moved 8 pixels to the right. Apply one $3 \times 3$
+edge detector at every position (a convolution), and, for comparison, a dense layer whose weights
+differ from position to position. The convolution finds the same edges in both images, just moved;
+the dense layer gives two unrelated outputs, because the pattern now meets different weights.
 
 %% code
-mlp_params = 3072 * 3072 + 3072
-conv_params = 3 * 3 * 3 * 64 + 64
-print(f"MLP layer 3072 -> 3072: {mlp_params:,} parameters")
-print(f"Conv layer 3 -> 64 channels, 3x3 kernel: {conv_params:,} parameters "
-      f"(and it keeps the 32x32 layout)")
+img = load_cifar10(train=True)[7][0].mean(dim=0)            # one image, grayscale [32, 32]
+shift = 8
+x = img[None, None]                                          # [1, 1, 32, 32]
+x_shift = torch.zeros_like(x)
+x_shift[..., shift:] = x[..., :-shift]                       # moved right, black fill
+
+edge = torch.tensor([[[[1.0, 0, -1], [2, 0, -2], [1, 0, -1]]]])    # vertical-edge detector
+conv_out = F.conv2d(x, edge, padding=1)[0, 0]
+conv_out_shift = F.conv2d(x_shift, edge, padding=1)[0, 0]
+
+torch.manual_seed(0)
+W = torch.randn(32 * 32, 32 * 32) / 32                       # dense layer: one weight per (output, input) pair
+dense_out = (W @ x.flatten()).view(32, 32)
+dense_out_shift = (W @ x_shift.flatten()).view(32, 32)
+
+
+def shifted_match(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Correlation between a moved right by `shift` and b, away from the borders."""
+    a, b = a[2:30, 2:30 - shift].flatten(), b[2:30, 2 + shift:30].flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float(a @ b / (a.norm() * b.norm()))
+
+
+panels = [(x[0, 0], "image", "gray"), (x_shift[0, 0], f"moved {shift} px", "gray"),
+          (conv_out, "conv: image", "RdBu_r"), (conv_out_shift, "conv: moved image", "RdBu_r"),
+          (dense_out, "dense: image", "RdBu_r"), (dense_out_shift, "dense: moved image", "RdBu_r")]
+fig, axes = plt.subplots(1, 6, figsize=(15, 2.9))
+for ax, (m, title, cmap) in zip(axes, panels):
+    ax.imshow(m, cmap=cmap)
+    ax.set_title(title, fontsize=10)
+    ax.axis("off")
+fig.tight_layout()
+plt.show()
+print(f"conv : response to the moved image vs. moved response, correlation = "
+      f"{shifted_match(conv_out, conv_out_shift):.2f}")
+print(f"dense: response to the moved image vs. moved response, correlation = "
+      f"{shifted_match(dense_out, dense_out_shift):.2f}")
+
+%% md
+The convolution's output moves with the image (correlation 1.00): what it learned about an edge at one
+place applies everywhere. The dense layer's output has nothing to do with its earlier output
+(correlation near 0); to recognize the pattern in its new position it would have to learn it again
+with other weights. This is why a dense layer on $32 \times 32 \times 3$ inputs needs millions of weights,
+and a $3 \times 3$ convolution needs 27 per output channel.
+
+**Locality.** How much does a pixel tell us about the pixels around it? Over all 50,000 training
+images we correlate the centre pixel $(16, 16)$ with every other position.
+
+%% code
+gray = torch.from_numpy(load_cifar10(train=True).data).float().mean(dim=-1)   # [50000, 32, 32]
+z = (gray - gray.mean(dim=0)) / gray.std(dim=0)                               # standardize each position
+corr = (z * z[:, 16, 16][:, None, None]).mean(dim=0)                          # [32, 32]
+
+rows, cols = torch.meshgrid(torch.arange(32), torch.arange(32), indexing="ij")
+dist = ((rows - 16) ** 2 + (cols - 16) ** 2).float().sqrt()
+
+fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+axes[0].imshow(load_cifar10(train=True)[7][0].permute(1, 2, 0))
+axes[0].plot(16, 16, "o", color="red", ms=6)
+axes[0].set_title("centre pixel (16, 16)")
+axes[0].axis("off")
+im = axes[1].imshow(corr, cmap="viridis", vmin=0, vmax=1)
+axes[1].set_title("correlation with the centre pixel")
+axes[1].axis("off")
+fig.colorbar(im, ax=axes[1], fraction=0.046)
+axes[2].scatter(dist.flatten(), corr.flatten(), s=6, alpha=0.5)
+axes[2].set(xlabel="distance from the centre (pixels)", ylabel="correlation",
+            title="nearby pixels predict each other")
+fig.tight_layout()
+plt.show()
+for d in [1, 2, 4, 8, 16]:
+    print(f"distance {d:2d} px: mean correlation {corr[dist.round() == d].mean():.2f}")
+
+%% md
+Neighbouring pixels are strongly correlated (0.84 at one pixel), and the dependence fades within about
+ten pixels. Most of what a unit needs to know about position $(i, j)$ is in a small window around it,
+which is the justification for setting all weights outside that window to zero. Objects are larger
+than $3 \times 3$, of course; stacking layers lets windows grow (§1.7).
 
 %% md
 ## 1.2 Cross-correlation from scratch
@@ -78,11 +154,11 @@ The function below computes it with two explicit loops.
 %% md
 ![Two-dimensional cross-correlation](figures/third_party/d2l/correlation.png)
 
-*Figure 1.2. Cross-correlation: the shaded output 19 = 0·0 + 1·1 + 3·2 + 4·3.*
+*Figure 1.1. Cross-correlation: the shaded output 19 = 0·0 + 1·1 + 3·2 + 4·3.*
 
 <img src="figures/01_cross_correlation.gif" width="640" alt="sliding window animation">
 
-*Figure 1.3. The kernel slides over the input; each position produces one output value (the arithmetic for the current position is written underneath).*
+*Figure 1.2. The kernel slides over the input; each position produces one output value (the arithmetic for the current position is written underneath).*
 
 %% code
 #| export
@@ -168,11 +244,11 @@ meet exactly this layer again as the *patch embedding* of the Vision Transformer
 <td><img src="figures/third_party/conv_arithmetic/padding_strides.gif" width="190"><br><small>padding 1, stride 2</small></td>
 </tr></table>
 
-*Figure 1.4. A 3 x 3 kernel (the shaded window on the blue input, below) producing the output (green, above) with different padding (dashed cells) and stride.*
+*Figure 1.3. A 3 x 3 kernel (the shaded window on the blue input, below) producing the output (green, above) with different padding (dashed cells) and stride.*
 
 ![Output sizes of three layers used in this tutorial](figures/01_output_size.png)
 
-*Figure 1.5. The output-size formula for the three strided or padded layers of our two models: a SmallCNN convolution keeps 32 x 32, max pooling halves it, and the ViT's patch embedding (kernel = stride = 4) gives 8 x 8 tokens.*
+*Figure 1.4. The output-size formula for the three strided or padded layers of our two models: a SmallCNN convolution keeps 32 x 32, max pooling halves it, and the ViT's patch embedding (kernel = stride = 4) gives 8 x 8 tokens.*
 
 %% code
 #| export
@@ -240,11 +316,11 @@ each pixel independently: it is a fully connected layer applied to every pixel, 
 %% md
 ![Convolution with two input channels](figures/third_party/d2l/conv-multi-in.png)
 
-*Figure 1.6. With several input channels, each channel is cross-correlated with its own kernel slice and the results are summed into one output channel.*
+*Figure 1.5. With several input channels, each channel is cross-correlated with its own kernel slice and the results are summed into one output channel.*
 
 ![A 1 x 1 convolution](figures/third_party/d2l/conv-1x1.png)
 
-*Figure 1.7. A 1 x 1 convolution with 3 input and 2 output channels: a linear layer applied to the channel vector of every pixel.*
+*Figure 1.6. A 1 x 1 convolution with 3 input and 2 output channels: a linear layer applied to the channel vector of every pixel.*
 
 %% code
 def corr2d_multi_in_out(X: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
@@ -270,7 +346,7 @@ the output insensitive to *small* shifts inside a window, but, as we test next, 
 %% md
 ![Max and average pooling](figures/01_pooling.png)
 
-*Figure 1.8. 2 x 2 pooling with stride 2 on the example below: each output summarizes one coloured window.*
+*Figure 1.7. 2 x 2 pooling with stride 2 on the example below: each output summarizes one coloured window.*
 
 %% code
 X = torch.tensor([[1.0, 2, 0, 0], [3, 4, 0, 1], [0, 0, 5, 6], [1, 0, 7, 8]])
@@ -300,11 +376,11 @@ effects are excluded and only the effect of the layer type remains.
 %% md
 ![Equivariance of feature maps, invariance of the prediction](figures/01_equivariance.png)
 
-*Figure 1.9. The trained SmallCNN (from Notebook 04) on a test image and on the same image shifted 4 pixels to the right (circularly). The block-1 feature map moves with the image (equivariance; the dashed line marks the same content); the prediction stays "horse" and the probabilities change only a little (approximate invariance).*
+*Figure 1.8. The trained SmallCNN (from Notebook 04) on a test image and on the same image shifted 4 pixels to the right (circularly). The block-1 feature map moves with the image (equivariance; the dashed line marks the same content); the prediction stays "horse" and the probabilities change only a little (approximate invariance).*
 
 <img src="figures/01_shift.gif" width="720" alt="shifting the input">
 
-*Figure 1.10. The same experiment as an animation, for shifts of 0 to 8 pixels.*
+*Figure 1.9. The same experiment as an animation, for shifts of 0 to 8 pixels.*
 
 %% code
 def equivariance_error(f, x: torch.Tensor, shift: int, out_shift: int) -> float:
@@ -389,7 +465,7 @@ matters, is much smaller and roughly Gaussian. We measure it in Notebook 05.
 %% md
 ![Receptive field growth in the SmallCNN](figures/01_receptive_field.png)
 
-*Figure 1.11. Left: every unit that can influence one block-3 unit (orange), traced down through the layers; stacking 3 x 3 convolutions widens the cone by 2 units per layer, pooling doubles the step. Right: the theoretical receptive field after each layer on a 32 x 32 image.*
+*Figure 1.10. Left: every unit that can influence one block-3 unit (orange), traced down through the layers; stacking 3 x 3 convolutions widens the cone by 2 units per layer, pooling doubles the step. Right: the theoretical receptive field after each layer on a 32 x 32 image.*
 
 %% code
 #| export
@@ -438,7 +514,7 @@ mode. Below we implement batch normalization by hand and check it against
 %% md
 ![Which values BatchNorm and LayerNorm normalize together](figures/01_bn_ln.png)
 
-*Figure 1.12. Each cube is a batch of activations; the coloured cells share one mean and variance. BatchNorm (in the SmallCNN) pools one channel over all images and positions; LayerNorm (in the SmallViT, Notebook 02) pools the features of one token of one image.*
+*Figure 1.11. Each cube is a batch of activations; the coloured cells share one mean and variance. BatchNorm (in the SmallCNN) pools one channel over all images and positions; LayerNorm (in the SmallViT, Notebook 02) pools the features of one token of one image.*
 
 %% code
 def batch_norm_manual(x, gamma, beta, running_mean, running_var, training, momentum=0.1, eps=1e-5):
@@ -497,11 +573,11 @@ and keyword arguments, so adding a new architecture never requires changing the 
 %% md
 ![The SmallCNN architecture](figures/01_smallcnn.png)
 
-*Figure 1.13. The SmallCNN: each slab is a feature map (height = spatial size, width = number of channels on a log scale). Parameter counts and receptive fields are those printed below.*
+*Figure 1.12. The SmallCNN: each slab is a feature map (height = spatial size, width = number of channels on a log scale). Parameter counts and receptive fields are those printed below.*
 
 ![VGG blocks](figures/third_party/d2l/vgg.png)
 
-*Figure 1.14. For comparison: AlexNet and VGG, the network family our SmallCNN imitates, built from repeated blocks of 3 x 3 convolutions followed by pooling.*
+*Figure 1.13. For comparison: AlexNet and VGG, the network family our SmallCNN imitates, built from repeated blocks of 3 x 3 convolutions followed by pooling.*
 
 %% code
 #| export
@@ -685,9 +761,9 @@ residual idea: every Transformer block in Notebook 02 has the form $\mathbf{x} +
 * A. Araujo, W. Norris, J. Sim. Computing receptive fields of convolutional neural networks. *Distill*, 2019.
 * V. Dumoulin, F. Visin. A guide to convolution arithmetic for deep learning. arXiv:1603.07285, 2016.
 
-**Figures and code.** Figures 1.2, 1.6, 1.7 and 1.14: Zhang et al., *Dive into Deep Learning*, d2l.ai,
-CC BY-SA 4.0. Figure 1.4: Dumoulin & Visin, github.com/vdumoulin/conv_arithmetic, MIT License. Our
-own figures follow the designs of d2l §6.1 and Prince Fig. 10.4 (1.1), Prince Fig. 10.11 (1.8),
-Bishop & Bishop Fig. 9.2 and Prince Fig. 10.1 (1.9), Bishop & Bishop Fig. 10.9 and Araujo et al.
-(1.11), Wu & He Fig. 2 (1.12), and Bishop & Bishop Fig. 10.10 (1.13). `corr2d` and the
+**Figures and code.** Figures 1.1, 1.5, 1.6 and 1.13: Zhang et al., *Dive into Deep Learning*, d2l.ai,
+CC BY-SA 4.0. Figure 1.3: Dumoulin & Visin, github.com/vdumoulin/conv_arithmetic, MIT License. Our
+own figures follow the designs of Prince Fig. 10.11 (1.7),
+Bishop & Bishop Fig. 9.2 and Prince Fig. 10.1 (1.8), Bishop & Bishop Fig. 10.9 and Araujo et al.
+(1.10), Wu & He Fig. 2 (1.11), and Bishop & Bishop Fig. 10.10 (1.12). `corr2d` and the
 kernel-learning example are from d2l §7.2 (MIT-0).
