@@ -75,8 +75,27 @@ CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
 CIFAR10_STD = (0.2470, 0.2435, 0.2616)
 
 
+CIFAR10_MIRROR = ("https://github.com/ie582-fall2026/ie582-cnn-vs-vit-tutorial/"
+                  "releases/download/v1/cifar-10-python.tar.gz")
+
+
+def _fetch_cifar10_archive() -> None:
+    """Put the CIFAR-10 archive into DATA_ROOT from the tutorial's mirror (seconds instead of
+    many minutes from the original server). torchvision then checks its MD5 and extracts it;
+    if the mirror is unreachable, torchvision downloads from the original URL instead."""
+    archive = DATA_ROOT / "cifar-10-python.tar.gz"
+    if (DATA_ROOT / "cifar-10-batches-py").exists() or archive.exists():
+        return
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    try:
+        urllib.request.urlretrieve(CIFAR10_MIRROR, archive)
+    except (OSError, urllib.error.URLError):
+        archive.unlink(missing_ok=True)
+
+
 def load_cifar10(train: bool, transform: Optional[Callable] = None) -> datasets.CIFAR10:
     """The official CIFAR-10 training (50k) or test (10k) set; downloads once (~170 MB)."""
+    _fetch_cifar10_archive()
     return datasets.CIFAR10(DATA_ROOT, train=train, download=True,
                             transform=transform or transforms.ToTensor())
 
