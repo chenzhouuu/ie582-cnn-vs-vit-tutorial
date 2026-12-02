@@ -108,7 +108,10 @@ def build_notebook(src: Path) -> tuple[nbformat.NotebookNode, list[str]]:
                 text = colab_badge(nb_name) + "\n\n" + text
             nb_cells.append(new_markdown_cell(text))
             if i == 0:
-                nb_cells.append(new_code_cell(SETUP_CELL.format(repo=REPO)))
+                setup = SETUP_CELL.format(repo=REPO)
+                if src.stem.startswith("assignment"):          # no training in the assignment
+                    setup = setup.split("\nQUICK = ")[0] + '\nprint("repository root:", ROOT, "| Colab:", IN_COLAB)'
+                nb_cells.append(new_code_cell(setup))
         else:
             nb_cells.append(new_code_cell(text))
             if text.startswith(EXPORT_MARKER):
