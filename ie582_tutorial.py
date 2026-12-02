@@ -330,7 +330,7 @@ def count_macs(model: nn.Module, x: torch.Tensor) -> Dict[str, int]:
                if isinstance(m, (nn.Conv2d, nn.Linear))]
     try:
         with torch.no_grad():
-            model.eval()(x[:1])
+            model.eval()(x[:1].to(next(model.parameters()).device))
     finally:
         for h in handles:
             h.remove()
