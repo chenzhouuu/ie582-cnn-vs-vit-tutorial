@@ -20,8 +20,8 @@ Every notebook opens directly in Google Colab (choose *Runtime → Change runtim
 | 07 | Errors, calibration, robustness | test-set evaluation, confusion, confident errors, calibration and temperature scaling, corruptions, Fourier view | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ie582-fall2026/ie582-cnn-vs-vit-tutorial/blob/main/notebooks/07_error_analysis_robustness.ipynb) |
 | 08 | Data scale and pre-training | the ViT paper's scaling argument, data-scaling curves for our models, fine-tuning pre-trained ResNet-18 and ViT-B/16 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ie582-fall2026/ie582-cnn-vs-vit-tutorial/blob/main/notebooks/08_scale_pretraining.ipynb) |
 
-**Mini-Project IV starter:** `notebooks/assignment_starter.ipynb` sets up data and the trained models
-for your device (GPU or CPU) and gives a code skeleton for every task.
+**Mini-Project IV starter:** `notebooks/assignment_starter.ipynb` runs on Colab's free T4 GPU, downloads
+every trained model of the assignment and gives a code skeleton for every task.
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ie582-fall2026/ie582-cnn-vs-vit-tutorial/blob/main/notebooks/assignment_starter.ipynb)
 
 ## How the notebooks work

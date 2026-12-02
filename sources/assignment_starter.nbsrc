@@ -3,43 +3,42 @@
 
 **Inductive Bias in Vision: CNNs vs Vision Transformers**
 
-This notebook sets up everything the assignment needs on your device and gives a code skeleton for
-every task. You do not train any model: all models are provided, trained with the protocol of
-Notebook 04. Your work is in the cells marked `# TODO`, each one or two lines, and in the
+This notebook sets up everything the assignment needs and gives a code skeleton for every task.
+The assignment is analysis only: every model is provided already trained, and nothing in it trains
+a model. Your work is in the cells marked `# TODO`, each one or two lines, and in the
 *Your analysis* cells, which feed your report.
 
-**Before you start.** In Colab: *File → Save a copy in Drive*, then work in the copy. Locally: copy
-this file before editing it. Run the cells from top to bottom.
+**Before you start.** Open the notebook in Colab, then *File → Save a copy in Drive* and work in the
+copy. The notebook runs on Colab's free T4 GPU, which it requests when it opens; if the first cell
+below stops with "no GPU", choose *Runtime → Change runtime type → T4 GPU* and run it again. Run the
+cells from top to bottom.
 
 | Section | Task |
 |---|---|
-| 0 | Setup: device, data, models, speed check |
+| 0 | Setup: GPU, data, all trained models, speed |
 | A | A3 model configuration (A1, A2 are written answers) |
 | B | Baseline logs, B1 perturbations, B2 ablations |
-| C | C2 translation, C3 shuffling, C4 training curves, C5 sanity check, C6 errors (C1 is written) |
+| C | C2 translation, C3 shuffling, C4 training curves, C5 sanity check, C6 errors, C7 pre-training (C1 is written) |
 
 ## 0. Setup
 
-The cell below imports the tutorial code (`ie582_tutorial.py`) and chooses the amount of data for
-your device. On a GPU every experiment uses the full validation split; on a CPU it uses the first
-1,000 validation images, which keeps each experiment to a few minutes. Report the setting you used.
+The cell below imports the tutorial code (`ie582_tutorial.py`), checks for the GPU and fixes the
+amount of data: every experiment uses the full 5,000-image validation split, and the final numbers
+use the full 10,000-image test split.
 
 %% code
 from ie582_tutorial import *
-import platform
-
 set_seed(42)
 DEVICE = get_device()
-ON_GPU = DEVICE.type == "cuda"
+if DEVICE.type != "cuda":
+    raise RuntimeError("no GPU: in Colab choose Runtime -> Change runtime type -> T4 GPU, then run again")
 
-N_EVAL = 5000 if ON_GPU else 1000          # validation images for B1, B2, C2, C3
-N_TRAIN_DIAG = 5000 if ON_GPU else 1000    # training images for the C4 diagnostic
-N_TEST = 10000                              # test images for final numbers and C6
-BATCH = 500 if ON_GPU else 200
-
-print(f"device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if ON_GPU else
-      f" ({platform.processor() or platform.machine()}, {os.cpu_count()} cores)"))
-print(f"N_EVAL={N_EVAL}, N_TRAIN_DIAG={N_TRAIN_DIAG}, N_TEST={N_TEST}, batch={BATCH}")
+N_EVAL = 5000         # validation images for B1, B2, C2, C3, C7
+N_TRAIN_DIAG = 5000   # training images for the C4 diagnostic
+N_TEST = 10000        # test images for final numbers (C6, C7)
+BATCH = 500
+print(f"device: {torch.cuda.get_device_name(0)} | N_EVAL={N_EVAL}, N_TRAIN_DIAG={N_TRAIN_DIAG}, "
+      f"N_TEST={N_TEST}, batch={BATCH}")
 
 %% md
 **Data.** `x_val, y_val` are the first `N_EVAL` images of the fixed validation split (raw pixels in
@@ -51,23 +50,26 @@ print("validation images:", tuple(x_val.shape), "| labels:", tuple(y_val.shape))
 show_images(list(x_val[:8]), [CIFAR10_CLASSES[c] for c in y_val[:8]], ncols=8);
 
 %% md
-**Models.** The five models of the assignment are downloaded from the tutorial release the first
-time (about 4 MB each) and kept in `checkpoints/`.
+**Models.** All trained weights of the assignment are downloaded from the tutorial release the first
+time (about 400 MB in total, most of it ViT-B/16) and kept in `checkpoints/`.
 
-| Name | Model |
-|---|---|
-| `cnn` | SmallCNN (baseline) |
-| `vit_p4` | SmallViT, patch size 4, positional embeddings (baseline) |
-| `vit_p4_nopos` | SmallViT, patch size 4, no positional embeddings |
-| `vit_p2` | SmallViT, patch size 2 |
-| `vit_p8` | SmallViT, patch size 8 |
+| Name | Model | Trained on |
+|---|---|---|
+| `cnn` | SmallCNN (baseline) | CIFAR-10 from scratch, 30 epochs |
+| `vit_p4` | SmallViT, patch size 4, positional embeddings (baseline) | CIFAR-10 from scratch |
+| `vit_p4_nopos` | SmallViT, patch size 4, no positional embeddings | CIFAR-10 from scratch |
+| `vit_p2` | SmallViT, patch size 2 | CIFAR-10 from scratch |
+| `vit_p8` | SmallViT, patch size 8 | CIFAR-10 from scratch |
+| `resnet18_ft` | ResNet-18, 11M parameters | ImageNet, then fine-tuned on CIFAR-10 at 224 x 224 |
+| `vitb16_ft` | ViT-B/16, 86M parameters | ImageNet, then fine-tuned on CIFAR-10 at 224 x 224 |
 
 `accuracy(model, x, y)` is the helper used throughout the notebook.
 
 %% code
 RUNS = ["cnn", "vit_p4", "vit_p4_nopos", "vit_p2", "vit_p8"]
+PRETRAINED = ["resnet18_ft", "vitb16_ft"]
 BASELINES = ["cnn", "vit_p4"]
-MODELS = {name: load_model(name) for name in RUNS}
+MODELS = {name: load_model(name) for name in RUNS + PRETRAINED}
 
 
 def accuracy(model: nn.Module, x: torch.Tensor, y: torch.Tensor) -> float:
@@ -76,31 +78,26 @@ def accuracy(model: nn.Module, x: torch.Tensor, y: torch.Tensor) -> float:
 
 
 for name, model in MODELS.items():
-    print(f"{name:13s} {count_params(model):>10,} parameters | "
-          f"validation accuracy on {N_EVAL} images: {accuracy(model, x_val, y_val):.4f}")
+    print(f"{name:13s} {count_params(model):>11,} parameters | "
+          f"validation accuracy: {accuracy(model, x_val, y_val):.4f}")
 
 %% md
-**Speed check.** How long does one pass over 1,000 images take on your device? The estimate for B1
-tells you whether to reduce `N_EVAL` further.
+**Speed.** Inference time per image on your GPU, used in B2.
 
 %% code
-def ms_per_image(model: nn.Module, n: int = 256) -> float:
+def ms_per_image(model: nn.Module, n: int = 512) -> float:
     """Wall-clock milliseconds per image for inference on n validation images."""
     predict_tensor(model, x_val[:32], BATCH)                 # warm-up
-    if ON_GPU:
-        torch.cuda.synchronize()
+    torch.cuda.synchronize()
     t0 = time.perf_counter()
     predict_tensor(model, x_val[:n], BATCH)
-    if ON_GPU:
-        torch.cuda.synchronize()
+    torch.cuda.synchronize()
     return 1000 * (time.perf_counter() - t0) / n
 
 
-SPEED = {name: ms_per_image(m) for name, m in MODELS.items()}
+SPEED = {name: ms_per_image(m, n=512) for name, m in MODELS.items()}
 for name, ms in SPEED.items():
-    print(f"{name:13s} {ms:7.3f} ms/image -> {ms:5.1f} s per 1,000 images")
-b1_seconds = sum(SPEED[n] for n in BASELINES) * N_EVAL * (5 + 4) / 1000
-print(f"estimated time for B1 (both baselines, 9 conditions): {b1_seconds / 60:.1f} min")
+    print(f"{name:13s} {ms:7.3f} ms/image")
 
 %% md
 ## Part A: Implementation
@@ -209,7 +206,7 @@ pd.DataFrame(acc_swap, index=SWAPS).rename_axis("swaps").round(4)
 ### B2. ViT ablation
 
 Accuracy, training time and peak GPU memory come from the training logs. Add the inference cost of
-each model on your device and its multiply-accumulates per image (`vit_macs` for a ViT,
+each model on your GPU and its multiply-accumulates per image (`vit_macs` for a ViT,
 `count_macs` for the CNN).
 
 %% code
@@ -223,7 +220,7 @@ for name in VITS:
                  "val acc (log)": summary.loc[name, "final_val_acc"],
                  "train min (log)": summary.loc[name, "train_minutes"],
                  "peak GPU MB (log)": summary.loc[name, "peak_gpu_mb"],
-                 "M MACs / image": macs / 1e6, "ms / image (yours)": SPEED[name]})
+                 "M MACs / image": macs / 1e6, "ms / image (your GPU)": SPEED[name]})
 b2 = pd.DataFrame(rows).set_index("run")
 
 fig, ax = plt.subplots(figsize=(5.5, 3.6))
@@ -389,6 +386,35 @@ models.
 |---|---|---|---|
 |  |  |  |  |
 
-## Bonus (optional, needs a GPU)
+### C7. Pre-training
 
-Fine-tune a pre-trained ResNet-18 and ViT-B/16 on CIFAR-10; Notebook 08 §8.6 shows one way.
+`resnet18_ft` and `vitb16_ft` were pre-trained on ImageNet (1.3M images) and fine-tuned on our
+45,000 CIFAR-10 training images (Notebook 08 §8.6). Compare them with the two models trained from
+scratch: test accuracy, and the region shuffling of B1(b).
+
+*Your prediction (write before running):* how do the ranking of CNN and ViT, and their reaction to
+shuffling, change with pre-training?
+
+%% code
+C7_MODELS = BASELINES + PRETRAINED
+rows = []
+for name in C7_MODELS:
+    m = MODELS[name]
+    test_acc = ...                                     # TODO(C7): accuracy of m on the test images
+    shuffle_acc = [accuracy(m, shuffle_regions(x_val, k, seed=PERTURB_SEED, indices=idx), y_val) for k in SWAPS]
+    rows.append({"model": name, "parameters (M)": count_params(m) / 1e6, "test acc": test_acc,
+                 **{f"{k} swaps": a for k, a in zip(SWAPS, shuffle_acc)}})
+c7 = pd.DataFrame(rows).set_index("model")
+
+fig, ax = plt.subplots(figsize=(5.5, 3.6))
+for name in C7_MODELS:
+    ax.plot(SWAPS, [c7.loc[name, f"{k} swaps"] for k in SWAPS], "o-", label=name)
+ax.set(xlabel="pairwise swaps of 8x8 regions", ylabel="accuracy",
+       title=f"C7 shuffling, {N_EVAL} validation images")
+ax.legend(fontsize=8)
+plt.show()
+c7.round(4)
+
+%% md
+*Your analysis (C7):* compare with your prediction and relate the results to the argument of C1.
+Which differences between the four models besides pre-training could explain what you see?

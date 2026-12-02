@@ -117,7 +117,7 @@ def build_notebook(src: Path) -> tuple[nbformat.NotebookNode, list[str]]:
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
         "language_info": {"name": "python"},
         "accelerator": "GPU",
-        "colab": {"provenance": []},
+        "colab": {"provenance": [], "gpuType": "T4"},
     })
     return nb, saved
 
